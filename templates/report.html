@@ -1,0 +1,19 @@
+{% extends "base.html" %}{% from "_widgets.html" import kpi %}{% set title = "Analysis report" %}{% block body %}
+<p class="note">{{ a.site.name }} &middot; {{ a.filename }} &middot; {{ a.created.strftime("%d %b %Y %H:%M") }} UTC &middot; Engine: {{ a.engine }}</p>
+<div class="grid kpis">{{ kpi("People detected", a.total, "detections in this upload") }}{{ kpi("Compliant", a.compliant) }}{{ kpi("Non-compliant", a.non_compliant, "", a.non_compliant > 0) }}{{ kpi("Uncertain", a.uncertain, "PPE could not be determined") }}</div>
+<p><a class="btn warn" href="/reports/{{ a.id }}.pdf">Download PDF</a> <a class="btn" href="{{ url_for('analytics.dashboard', site=a.site_id) }}">Site analytics</a></p>
+<p class="note">For video, counts come from the sampled frame with the most people. They are detections, not unique workers. AI observations are unverified and need human review. Smoking, zone and machinery hazards are not analyzed.</p>
+{% if a.frames %}<div class="card"><h2>People per analyzed frame</h2><canvas data-chart='{{ {"type": "line", "data": {"labels": a.frames|map(attribute="frame_time")|list, "datasets": [{"label": "People", "data": a.frames|map(attribute="people")|list, "borderColor": "#0b2545", "tension": 0.2}, {"label": "Non-compliant", "data": a.frames|map(attribute="non_compliant")|list, "borderColor": "#d64545", "tension": 0.2}]}}|tojson }}'></canvas>
+<p class="note">{{ a.frames|length }} frames sampled evenly from {{ a.frames[0].frame_time }} to {{ a.frames[-1].frame_time }} of the video; anything between samples is not analyzed. The same worker can appear in many frames, so these are not unique workers.</p></div><br>{% endif %}
+{% set word = {"yes":"Yes","no":"No","unknown":"Unknown"} %}
+<div class="card"><h2>Worker-wise results</h2>
+{% if a.persons %}<p>{% for item in ["helmet","vest","gloves","boots"] %}{% set n = a.persons|selectattr(item,"equalto","no")|list|length %}{% if n %}Missing {{item}}: {{n}}. {% endif %}{% endfor %}
+Gloves and boots appear only when the loaded PPE model supports them. "Unknown" means the model could not tell.</p>
+<div class="scroll"><table><tr><th>Worker</th><th>Evidence</th><th>Helmet</th><th>Vest</th><th>Gloves</th><th>Boots</th><th>Status</th><th>Confidence</th>{% if a.filename.lower().endswith(".mp4") %}<th>Time</th>{% endif %}</tr>
+{% for p in a.persons %}<tr><td>#{{p.number}}</td><td>{% if p.evidence %}<img src="/evidence/person/{{p.id}}" alt="Worker {{p.number}}" style="height:64px">{% endif %}</td>
+{% for v in [p.helmet, p.vest, p.gloves, p.boots] %}<td>{{ "Not supported" if v is none else word.get(v, v) }}</td>{% endfor %}
+<td>{{p.status.replace("_"," ")}}</td><td>{{"n/a" if p.confidence is none else "%.2f"|format(p.confidence)}}</td>{% if a.filename.lower().endswith(".mp4") %}<td>{{p.frame_time}}</td>{% endif %}</tr>{% endfor %}</table></div>
+{% else %}<p>No worker-level records for this analysis{% if a.total %} (it was analyzed before worker records were saved){% endif %}.</p>{% endif %}</div><br>
+<div class="card"><h2>Annotated evidence</h2><img src="/evidence/analysis/{{a.id}}" alt="Annotated evidence" style="max-width:100%;border-radius:8px"></div><br>
+<div class="card"><h2>Incidents</h2>{% for i in a.incidents %}<div class="inline"><b>{{ i.title }}</b> <span class="pill {{ i.severity|lower }}">{{ i.severity }}</span> <span class="pill">{{ i.status }}</span> {{ i.video_time or "" }}
+{% if current_user.role != "operator" %}<a class="btn" href="{{ url_for('incidents.detail', i=i.id) }}">Review incident #{{ i.id }}</a>{% endif %}</div>{% else %}<p class="note">No incidents were created from this analysis.</p>{% endfor %}</div>{% endblock %}

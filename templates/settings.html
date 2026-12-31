@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% from "_widgets.html" import table %}{% set title = "Settings" %}{% block body %}
+<div class="grid two"><div class="card"><h2>Profile</h2>{{ table(["Field", "Value"], profile) }}</div>
+<div class="card"><h2>Change password</h2><form method="post" action="{{ url_for('ui.change_password') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<p><input type="password" name="current" placeholder="Current password" required></p><p><input type="password" name="new" placeholder="New password (8+ characters)" required></p><button>Update password</button></form></div></div><br>
+{% if status %}<div class="card"><h2>System status</h2>{{ table(["Component", "State"], status) }}<p class="note">Email: in-app notifications always work. Email via SMTP is optional; Brevo email is not implemented yet.</p></div>{% endif %}{% endblock %}

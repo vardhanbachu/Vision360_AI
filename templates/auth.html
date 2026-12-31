@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% set title = "Create your organization" if register else "Log in" %}{% block body %}
+<section class="hero"><h1>VISION<b>360</b> AI</h1><p>Construction site safety monitoring and risk analytics.</p>
+<ul><li>Count people and check helmets and safety vests in photos and videos</li><li>Review evidence and track every safety incident</li><li>Alerts for site managers and clients, with organization-level privacy</li></ul></section>
+<section class="formside"><div style="width:100%;max-width:360px">{% for m in get_flashed_messages() %}<div class="msg">{{ m }}</div>{% endfor %}
+<h2 style="font-size:24px">{{ "Create your organization" if register else "Welcome back" }}</h2>
+<form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+{% if register %}<label>Organization</label><input name="org" maxlength="100" required>{% endif %}
+<label>Email</label><input name="email" type="email" maxlength="200" required><label>Password{{ " (8+ characters)" if register }}</label><input name="password" type="password" required>
+<button class="warn">{{ "Register" if register else "Log in" }}</button></form>
+<p class="note">{% if register %}Already registered? <a href="/login">Log in</a>{% else %}New organization? <a href="/register">Register</a>. Other team members are added by their administrator.{% endif %}</p></div></section>{% endblock %}

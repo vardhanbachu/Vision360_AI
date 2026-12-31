@@ -1,0 +1,4 @@
+{% extends "base.html" %}{% from "_widgets.html" import kpi, table %}{% set title = "Operator dashboard" %}{% block body %}
+<div class="grid kpis">{{ kpi("Uploads", d.uploads) }}{{ kpi("Registered cameras", d.cameras) }}</div>
+<p><a class="btn warn" href="{{ url_for('ui.upload') }}">Upload &amp; analyze</a> <a class="btn" href="{{ url_for('cameras.index') }}">Cameras</a></p>
+<div class="card"><h2>Recent analyses</h2>{{ table(d.report_cols, d.recent) }}</div>{% endblock %}

@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% set title = "Safety officer dashboard" %}{% block body %}
+<div class="grid kpis">{{ kpi("Open", d.n_open, "incidents", d.n_open > 0) }}{{ kpi("Under review", d.n_review) }}{{ kpi("Open zone entries", d.zone_open, "rule-based", d.zone_open > 0) }}{{ kpi("Non-compliant workers", d.non, "in all analyses") }}{{ kpi("Missing helmet", d.helmet, "worker records") }}{{ kpi("Missing vest", d.vest, "worker records") }}</div>
+<div class="grid two">{{ chart("Missing PPE by type", "bar", ["Helmet", "Vest"], [{"data": [d.helmet, d.vest], "backgroundColor": "#f26b21"}]) }}{{ chart("Incident status", "bar", d.state_labels, d.state_data) }}</div>
+<div class="card"><h2>Incident queue</h2>{{ table(d.incident_cols, d.open_rows, "No open incidents.") }}</div><br>
+<div class="card"><h2>Workers needing review</h2>{{ table(d.worker_cols, d.workers, "No non-compliant workers recorded.") }}</div>{% endblock %}

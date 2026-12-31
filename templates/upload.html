@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% set title = "Upload & Analyze" %}{% block body %}
+<div class="grid two"><div class="card"><h2>Analyze a photo or recorded video</h2>
+<form method="post" action="/analyze" enctype="multipart/form-data"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<p><select name="site_id" required>{% for s in sites %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select></p>
+<p><select name="camera_id"><option value="">Uploaded file (no camera)</option>{% for id, label in cams %}<option value="{{ id }}">Camera: {{ label }}</option>{% endfor %}</select></p>
+<p><input type="file" name="file" accept=".jpg,.jpeg,.png,.mp4" required></p><button class="warn" {{ 'disabled' if not sites }}>Analyze</button>{% if not sites %} <span class="note">Add a site first.</span>{% endif %}</form>
+<p class="note">JPG, PNG or MP4, up to 50 MB. Uploaded videos are analyzed after upload, about one frame every 2 seconds for up to 60 seconds. This is not live CCTV monitoring.</p></div>
+<div class="card"><h2>Detection status</h2><p><span class="pill {{ 'ok' if person else 'warn' }}">{{ 'Ready' if person else 'Fallback' }}</span> People: {{ person_text }}</p>
+<p><span class="pill {{ 'ok' if ppe else 'warn' }}">{{ 'Configured' if ppe else 'Not configured' }}</span> Helmet and vest model: {{ 'a PPE model file is configured (not yet validated on your site images)' if ppe else 'none, so PPE results are shown as Unknown' }}</p>
+<p><span class="pill warn">Unavailable</span> Gloves, boots, smoking and machinery detection: no validated model.</p></div></div>{% endblock %}

@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% set title = "Administrator dashboard" %}{% block body %}
+<div class="grid kpis">{{ kpi("Sites", d.sites) }}{{ kpi("Team members", d.users) }}{{ kpi("Uploads", d.uploads) }}{{ kpi("People detected", d.people, "sum over uploads") }}{{ kpi("PPE compliance", d.compliance, "of classifiable people") }}{{ kpi("Unresolved incidents", d.open, "", d.open > 0) }}{{ kpi("Open zone entries", d.zone_open, "rule-based", d.zone_open > 0) }}</div>
+<div class="grid two">{{ chart("Worker PPE status", "doughnut", d.status_labels, d.status_data) }}{{ chart("Incidents by severity", "bar", d.sev_labels, d.sev_data) }}</div>
+<div class="grid two">{{ chart("People detected per day (14 days)", "line", d.days, d.daily) }}<div class="card"><h2>Team by role</h2>{{ table(["Role", "Members"], d.roles) }}<p><a class="btn" href="{{ url_for('ui.users') }}">Manage users</a></p></div></div>
+<div class="card"><h2>Recent analyses</h2>{{ table(d.report_cols, d.recent) }}</div>{% endblock %}

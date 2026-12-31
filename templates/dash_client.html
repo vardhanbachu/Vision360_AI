@@ -1,0 +1,6 @@
+{% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% set title = "Client dashboard" %}{% block body %}
+<p class="note">Read-only view of your assigned site: {{ d.site_names }}. AI results need human review.</p>
+<div class="grid kpis">{{ kpi("PPE compliance", d.compliance, "of classifiable people") }}{{ kpi("People detected", d.people) }}{{ kpi("Open incidents", d.open, "", d.open > 0) }}{{ kpi("Resolved incidents", d.resolved) }}</div>
+<div class="grid two">{{ chart("Worker PPE status", "doughnut", d.status_labels, d.status_data) }}{{ chart("People detected per day (14 days)", "line", d.days, d.daily) }}</div>
+<div class="card"><h2>Incidents</h2>{{ table(d.incident_cols, d.incident_rows, "No incidents recorded.") }}</div><br>
+<div class="card"><h2>Reports</h2>{{ table(d.report_cols, d.recent, "No reports yet.") }}</div>{% endblock %}

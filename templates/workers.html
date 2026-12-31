@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% from "_widgets.html" import kpi, chart %}{% block body %}
+<div class="grid kpis">{% for label, value in kpis %}{{ kpi(label, value, "", label.startswith("Missing") and value > 0) }}{% endfor %}</div>
+<form class="inline" method="get">{% for f in filters %}{% if f.options is defined %}<select name="{{ f.name }}"><option value="">{{ f.label }}</option>{% for v, t in f.options %}<option value="{{ v }}" {{ 'selected' if request.args.get(f.name) == v|string }}>{{ t }}</option>{% endfor %}</select>{% else %}<input type="date" name="{{ f.name }}" value="{{ request.args.get(f.name, '') }}" title="{{ f.label }}">{% endif %}{% endfor %}
+<button>Filter</button> <a class="btn warn" href="{{ url_for('workers.export', **args) }}">Download CSV</a></form>
+<p class="note">Each record is one detection in the busiest analyzed frame of an upload. A detection number is not an identity, and the same person may appear in several uploads. Gloves and boots are shown only when a model supports them.</p>
+<div class="grid two">{{ chart("Status of filtered records", "doughnut", ["Compliant", "Non-compliant", "Uncertain"], [{"data": status_counts, "backgroundColor": ["#1f9d55", "#d64545", "#e8a317"]}]) }}
+<div class="card"><h2>Records ({{ total }})</h2><p class="note">Page {{ page }} of {{ pages }}, {{ items|length }} shown.</p>
+{% if page > 1 %}<a class="btn" href="{{ prev }}">Previous</a>{% endif %} {% if page < pages %}<a class="btn" href="{{ nxt }}">Next</a>{% endif %}</div></div>
+<div class="card"><table><tr><th>Evidence</th><th>Worker</th><th>Source</th><th>Site</th><th>Helmet</th><th>Vest</th><th>Status</th><th>Confidence</th><th>Video time</th><th></th></tr>
+{% for p in items %}<tr><td>{% if p.evidence %}<img class="thumb" src="/evidence/person/{{ p.id }}" alt="">{% endif %}</td><td>#{{ p.number }}</td><td>{{ p.analysis.filename }}</td><td>{{ p.analysis.site.name }}</td>
+<td>{{ p.helmet or "Not supported" }}</td><td>{{ p.vest or "Not supported" }}</td><td><span class="pill {{ {'compliant': 'ok', 'non_compliant': 'bad'}.get(p.status, '') }}">{{ p.status.replace("_", " ") }}</span></td><td>{{ conf(p) }}</td><td>{{ p.frame_time or "" }}</td><td><a href="{{ url_for('workers.detail', i=p.id) }}">Details</a></td></tr>
+{% else %}<tr><td colspan="10" class="note">No worker records match.</td></tr>{% endfor %}</table></div>{% endblock %}

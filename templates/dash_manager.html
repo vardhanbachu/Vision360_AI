@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% set title = "Manager dashboard" %}{% block body %}
+<div class="grid kpis">{{ kpi("Sites", d.sites) }}{{ kpi("Uploads", d.uploads) }}{{ kpi("People detected", d.people) }}{{ kpi("PPE compliance", d.compliance) }}{{ kpi("Unresolved incidents", d.open, "", d.open > 0) }}{{ kpi("High or critical open", d.urgent, "", d.urgent > 0) }}{{ kpi("Open zone entries", d.zone_open, "rule-based", d.zone_open > 0) }}</div>
+<div class="grid two">{{ chart("Compliance by site (%)", "bar", d.site_labels, d.site_data) }}{{ chart("Incident status", "bar", d.state_labels, d.state_data) }}</div>
+<div class="card"><h2>Open incidents</h2>{{ table(d.incident_cols, d.open_rows, "No open incidents.") }}</div><br>
+<div class="card"><h2>Recent analyses</h2>{{ table(d.report_cols, d.recent) }}</div>{% endblock %}

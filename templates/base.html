@@ -1,0 +1,18 @@
+{% from "_icons.html" import icon %}<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title|default("Report") }} | VISION360 AI</title><link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}"></head>
+<body class="{{ 'app' if current_user.is_authenticated else 'plain' }}">
+{% if current_user.is_authenticated %}<input type="checkbox" id="nav" hidden>
+<aside class="side"><div class="brand">VISION<b>360</b> AI</div>
+<nav>{% for ep, label, ic, _ in nav %}<a href="{{ url_for(ep) }}" class="{{ 'on' if request.endpoint == ep }}">{{ icon(ic) }}{{ label }}</a>{% endfor %}</nav>
+<small>Construction safety monitoring</small></aside>
+<div class="main"><header class="top"><label for="nav" class="burger">&#9776;</label>
+<form method="post" action="{{ url_for('ui.switch_site') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+<select name="site_id" onchange="this.form.submit()" aria-label="Site"><option value="">All sites</option>{% for s in all_sites %}<option value="{{ s.id }}" {{ 'selected' if s.id == active_site }}>{{ s.name }}</option>{% endfor %}</select></form>
+<form class="search" method="get" action="{{ url_for('ui.search') }}"><input name="q" placeholder="Search sites, reports, incidents" value="{{ request.args.get('q', '') if request.endpoint == 'ui.search' }}"></form>
+<span class="grow"></span><a class="bell" href="{{ url_for('ui.notifications') }}" title="Notifications">{{ icon('bell') }}{% if unread %}<em>{{ unread }}</em>{% endif %}</a>
+<div class="me"><b>{{ current_user.email }}</b><small>{{ current_user.role }} &middot; {{ current_user.org }}</small></div>
+<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button title="Log out">{{ icon('logout') }}</button></form></header>
+<main class="content"><div class="pagehead"><div class="crumbs">VISION360 / {{ title|default("Report") }}</div><h1>{{ title|default("Safety report") }}</h1></div>
+{% for m in get_flashed_messages() %}<div class="msg">{{ m }}</div>{% endfor %}{% endif %}
+{% block body %}{% endblock %}
+{% if current_user.is_authenticated %}</main></div><script src="{{ url_for('static', filename='chart.umd.js') }}"></script><script src="{{ url_for('static', filename='app.js') }}"></script>{% endif %}</body></html>

@@ -1,0 +1,5 @@
+{% macro kpi(label, value, note="", alert=false) %}<div class="card kpi {{ 'alert' if alert }}"><span>{{ label }}</span><b>{{ value }}</b><small>{{ note }}</small></div>{% endmacro %}
+{% macro chart(title, type, labels, datasets, show=none) %}<div class="card"><h2>{{ title }}</h2>{% if (show if show is not none else datasets|map(attribute="data")|map("sum")|sum) %}<canvas data-chart='{{ {"type": type, "data": {"labels": labels, "datasets": datasets}}|tojson }}'></canvas>{% else %}<p class="note">No data yet.</p>{% endif %}</div>{% endmacro %}
+{% macro table(columns, rows, empty="Nothing to show yet.") %}<div class="scroll"><table><tr>{% for c in columns %}<th>{{ c }}</th>{% endfor %}</tr>
+{% for r in rows %}<tr>{% for c in r %}<td>{% if c is string %}{{ c }}{% elif c[0] == "img" %}<img class="thumb" src="{{ c[1] }}" alt="">{% elif c[0] == "pill" %}<span class="pill {{ c[2] }}">{{ c[1] }}</span>{% else %}<a href="{{ c[1] }}">{{ c[0] }}</a>{% endif %}</td>{% endfor %}</tr>
+{% else %}<tr><td colspan="{{ columns|length }}" class="note">{{ empty }}</td></tr>{% endfor %}</table></div>{% endmacro %}

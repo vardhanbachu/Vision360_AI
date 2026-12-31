@@ -1,0 +1,7 @@
+{% extends "base.html" %}{% from "_widgets.html" import table %}{% block body %}
+<div class="grid two"><div class="card"><h2>Evidence</h2>{% if p.evidence %}<img src="/evidence/person/{{ p.id }}" alt="Worker {{ p.number }}" style="max-width:100%;border-radius:8px">{% else %}<p class="note">No evidence image saved.</p>{% endif %}
+<p class="note">A cropped region of the analyzed frame. See the <a href="{{ url_for('report', i=a.id) }}">full annotated report</a>.</p></div>
+<div class="card"><h2>Detection record</h2>{{ table(["Field", "Value"], [["Detection number", "#" ~ p.number], ["Source", a.filename], ["Site", a.site.name], ["Analyzed (UTC)", when(a.created)], ["Video time", p.frame_time or "image"], ["Detection confidence", conf],
+["Helmet", p.helmet or "Not supported"], ["Vest", p.vest or "Not supported"], ["Gloves", p.gloves or "Not supported"], ["Boots", p.boots or "Not supported"], ["Overall status", p.status.replace("_", " ")], ["Box (x, y, width, height)", "%s, %s, %s, %s"|format(p.x, p.y, p.w, p.h)], ["Engine", a.engine]]) }}
+<p class="note">The status is an AI observation that needs human review. It does not identify the person and must not be used alone for disciplinary decisions.</p></div></div><br>
+<div class="card"><h2>Other detections in this analysis</h2><p>{% for s in siblings %}{% if s.id == p.id %}<b>#{{ s.number }}</b>{% else %}<a href="{{ url_for('workers.detail', i=s.id) }}">#{{ s.number }}</a>{% endif %} {% endfor %}</p><a class="btn" href="{{ url_for('workers.index') }}">Back to Worker Monitoring</a></div>{% endblock %}

@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: vision360-ai
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && python scripts/download_models.py yolox_tiny
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 300
+    envVars:
+      - {key: PERSON_MODEL, value: yolox_tiny}
+      - key: SECRET_KEY
+        generateValue: true
+      - key: CAMERA_ENCRYPTION_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      # Add these in the Render dashboard (Environment tab) when you are ready. See docs/RENDER_DEPLOYMENT.md.
+      #   SITE_URL          https://<your-service>.onrender.com   (links in alerts)
+      #   BREVO_API_KEY     <from Brevo>                            (email alerts)
+      #   MAIL_FROM_EMAIL   <a sender verified in Brevo>
+      #   CRON_TOKEN        <random string>                         (optional: camera health check)
+      #   PPE_MODEL_PATH    models/ppe_yolo26s.onnx                 (optional: also add ppe_yolo26s to the build command)

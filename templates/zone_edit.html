@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block body %}
+<div class="grid two"><div class="card"><h2>Draw the zone</h2>
+<div style="position:relative"><canvas id="zc" style="width:100%;background:#e9edf4;border-radius:8px;cursor:crosshair"></canvas></div>
+<p class="note" id="refnote">Reference image: loading...</p>
+{% if can_edit %}<p class="note">Click to add corner points. Drag a point to move it. The outline closes automatically.</p><p><button type="button" id="undo">Undo last point</button> <button type="button" id="clear">Clear</button></p>{% endif %}</div>
+<div class="card"><h2>{{ "Zone details" if can_edit else "Zone" }}</h2>
+<form method="post" action="{{ url_for('zones.save') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% if z %}<input type="hidden" name="id" value="{{ z.id }}">{% endif %}
+<input type="hidden" name="polygon" id="polygon" value='{{ polygon|tojson }}'>
+<p><input name="name" placeholder="Zone name" maxlength="150" value="{{ z.name if z else '' }}" required {{ 'disabled' if not can_edit }}></p>
+<p><select name="site_id" id="site" {{ 'disabled' if not can_edit }}>{% for s in sites %}<option value="{{ s.id }}" {{ 'selected' if z and z.site_id == s.id }}>{{ s.name }}</option>{% endfor %}</select></p>
+<p><select name="camera_id" id="cam" {{ 'disabled' if not can_edit }}><option value="">Whole site (uploads and every camera)</option>{% for c in cams %}<option value="{{ c.id }}" data-site="{{ c.site_id }}" {{ 'selected' if z and z.camera_id == c.id }}>Camera: {{ c.name }}</option>{% endfor %}</select></p>
+<p><select name="severity" {{ 'disabled' if not can_edit }}>{% for l in levels %}<option {{ 'selected' if (z.severity if z else 'High') == l }}>{{ l }}</option>{% endfor %}</select> <span class="note">Severity of an incident when someone enters</span></p>
+{% if can_edit %}<button class="warn">Save zone</button>{% endif %} <a class="btn" href="{{ url_for('zones.index') }}">Back</a></form>
+<p class="note">Camera zones apply to live snapshots from that camera and to uploads tagged with it. Whole-site zones apply to every upload and camera of the site. Detection uses the point at each person's feet.</p></div></div>
+<script>window.ZONE_EDIT={{ 'true' if can_edit else 'false' }};window.REF="{{ url_for('zones.reference') }}";</script><script src="{{ url_for('static', filename='zones.js') }}"></script>{% endblock %}
