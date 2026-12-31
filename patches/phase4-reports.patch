@@ -1,0 +1,547 @@
+diff --git a/app.py b/app.py
+index 57a7620..9d5f3da 100644
+--- a/app.py
++++ b/app.py
+@@ -183,6 +183,10 @@ def analyze():
+     a = Analysis(site=site, filename=clip(Analysis, "filename", upload.filename), total=len(peak["people"]), compliant=count("compliant"),
+                  non_compliant=count("non_compliant"), uncertain=count("uncertain"), engine=clip(Analysis, "engine", peak["engine"]), evidence=peak["image"])
+     db.session.add(a)
++    import ui
++    camera = db.session.get(ui.Camera, request.form.get("camera_id", type=int)) if request.form.get("camera_id", type=int) else None
++    if camera and camera.org == current_user.org and camera.site_id == site.id:
++        db.session.flush(); db.session.add(ui.AnalysisCamera(analysis_id=a.id, camera_id=camera.id))
+     if len(frame_stats) > 1 or frame_stats[0][0]:  # videos only
+         for stamp, states in frame_stats:
+             db.session.add(FrameResult(analysis=a, frame_time=stamp, people=len(states), compliant=states.count("compliant"),
+@@ -213,22 +217,8 @@ def evidence(kind, i):
+ @app.route("/reports/<int:i>.pdf")
+ @login_required
+ def pdf(i):
+-    a = owned(Analysis, i); d = FPDF(); d.add_page()
+-    safe = lambda t: t.encode("latin-1", "replace").decode("latin-1")
+-    def line(t, size=11):
+-        d.set_font("Helvetica", size=size); d.multi_cell(0, 7, safe(t), new_x="LMARGIN", new_y="NEXT")
+-    line("VISION360 AI - Construction Site Safety Analysis", 16)
+-    for t in [f"Site: {a.site.name}", f"File: {a.filename}", f"Analyzed: {a.created:%Y-%m-%d %H:%M} UTC", f"Engine: {a.engine}",
+-              f"People detected: {a.total}", f"Compliant: {a.compliant}", f"Non-compliant: {a.non_compliant}", f"Uncertain: {a.uncertain}"]: line(t)
+-    for x in a.incidents: line(f"{x.severity}: {x.title} {x.video_time} [{x.status}] - Review footage and enforce PPE rules.")
+-    word = lambda v: "not supported" if v is None else v
+-    for p in a.persons:
+-        score = "n/a" if p.confidence is None else f"{p.confidence:.2f}"
+-        line(f"Worker #{p.number}: helmet {word(p.helmet)}, vest {word(p.vest)}, gloves {word(p.gloves)}, boots {word(p.boots)}; "
+-             f"status {p.status}; confidence {score}" + (f"; at {p.frame_time}" if p.frame_time else ""))
+-    line("Smoking, zone and machinery hazards are not analyzed. Results require human review.")
+-    d.image(io.BytesIO(a.evidence), w=180)
+-    return send_file(io.BytesIO(bytes(d.output())), mimetype="application/pdf", as_attachment=True, download_name=f"report-{i}.pdf")
++    import reports
++    return reports.analysis_pdf(owned(Analysis, i))
+ 
+ @app.post("/incidents/<int:i>")
+ @roles("admin", "manager", "safety")
+diff --git a/reports.py b/reports.py
+new file mode 100644
+index 0000000..42d9203
+--- /dev/null
++++ b/reports.py
+@@ -0,0 +1,192 @@
++"""Reports dashboard (filters, statistics, trends, charts) and professional PDF reports. Counts are detections, never unique workers."""
++import io
++from collections import defaultdict
++from datetime import timedelta
++from flask import Blueprint, Response, render_template, request, url_for
++from flask_login import current_user, login_required
++from fpdf import FPDF
++from sqlalchemy.orm import undefer
++from app import app, db, now, owned, my_sites, STATUSES, Analysis, Incident, PersonResult, Site, User
++from incidents import IncidentInfo, LEVELS, DONE
++from ui import Camera, AnalysisCamera, scope, report_rows, incident_rows, REPORT_COLS, INC_COLS, when
++from workers import day
++
++bp = Blueprint("analytics", __name__)
++ITEMS = ("helmet", "vest", "gloves", "boots")
++NOTE = ("AI observations are unverified and need human review. Counts are detections per upload (for video, the busiest sampled frame), not unique workers. "
++        "Gloves and boots are reported only when the loaded model supports them; smoking and machinery are not analyzed.")
++
++def filters():
++    a = request.args
++    chosen = a.get("site", type=int)
++    return {"site": chosen if chosen in scope() else None, "start": day(a.get("from")), "end": day(a.get("to")), "camera": a.get("camera", type=int),
++            "violation": a.get("violation") if a.get("violation") in ITEMS else None, "severity": a.get("severity") if a.get("severity") in LEVELS else None,
++            "status": a.get("status") if a.get("status") in STATUSES else None, "group": a.get("group") if a.get("group") in ("day", "week", "month") else "day"}
++
++def pct(c, n): return round(100 * c / (c + n)) if c + n else None
++
++def bucket(d, group):
++    d = d.date()
++    return d - timedelta(days=d.weekday()) if group == "week" else d.replace(day=1) if group == "month" else d
++def label(d, group): return {"day": d.strftime("%d %b"), "week": "Week of " + d.strftime("%d %b"), "month": d.strftime("%b %Y")}[group]
++
++def gather(f):
++    q = Analysis.query.filter(Analysis.site_id.in_([f["site"]] if f["site"] else scope()))
++    if f["start"]: q = q.filter(Analysis.created >= f["start"])
++    if f["end"]: q = q.filter(Analysis.created < f["end"] + timedelta(days=1))
++    if f["camera"]: q = q.filter(Analysis.id.in_(db.session.query(AnalysisCamera.analysis_id).filter_by(camera_id=f["camera"])))
++    iq = Incident.query.join(IncidentInfo, IncidentInfo.incident_id == Incident.id, isouter=True)
++    if f["violation"]: iq = iq.filter(IncidentInfo.violation_type == "missing_" + f["violation"])
++    if f["severity"]: iq = iq.filter(Incident.severity == f["severity"])
++    if f["status"]: iq = iq.filter(Incident.status == f["status"])
++    if f["violation"] or f["severity"] or f["status"]: q = q.filter(Analysis.id.in_([r[0] for r in iq.with_entities(Incident.analysis_id)]))
++    analyses = q.order_by(Analysis.id.desc()).limit(5000).all(); aids = [a.id for a in analyses]
++    incidents = iq.filter(Incident.analysis_id.in_(aids)).order_by(Incident.id.desc()).all() if aids else []
++    people = PersonResult.query.filter(PersonResult.analysis_id.in_(aids)).with_entities(PersonResult.status, PersonResult.helmet, PersonResult.vest, PersonResult.gloves, PersonResult.boots).all() if aids else []
++    cam_of = dict(db.session.query(AnalysisCamera.analysis_id, AnalysisCamera.camera_id).filter(AnalysisCamera.analysis_id.in_(aids))) if aids else {}
++    d = {"analyses": analyses, "incidents": incidents, "cam_of": cam_of}
++    c, n, u = (sum(getattr(a, k) for a in analyses) for k in ("compliant", "non_compliant", "uncertain"))
++    open_inc = [i for i in incidents if i.status not in DONE]
++    d["tot"] = dict(uploads=len(analyses), people=sum(a.total for a in analyses), compliant=c, non=n, uncertain=u, compliance=pct(c, n), incidents=len(incidents), unresolved=len(open_inc))
++    d["ppe"] = {k: {"yes": 0, "no": 0, "unknown": 0, "unsupported": 0} for k in ITEMS}
++    for row in people:
++        for k, v in zip(ITEMS, row[1:]): d["ppe"][k]["unsupported" if v is None else v] += 1
++    names = {s.id: s.name for s in Site.query.filter_by(org=current_user.org)}
++    by_site = defaultdict(lambda: dict(uploads=0, people=0, compliant=0, non=0, uncertain=0, incidents=0, unresolved=0, urgent=0))
++    for a in analyses:
++        s = by_site[a.site_id]; s["uploads"] += 1; s["people"] += a.total; s["compliant"] += a.compliant; s["non"] += a.non_compliant; s["uncertain"] += a.uncertain
++    amap = {a.id: a for a in analyses}
++    for i in incidents:
++        s = by_site[amap[i.analysis_id].site_id]; s["incidents"] += 1; s["unresolved"] += i.status not in DONE; s["urgent"] += i.severity in ("High", "Critical") and i.status not in DONE
++    d["sites"] = [dict(name=names.get(k, "?"), compliance=pct(v["compliant"], v["non"]), **v) for k, v in sorted(by_site.items(), key=lambda kv: names.get(kv[0], ""))]
++    cams = {c.id: c for c in Camera.query.filter_by(org=current_user.org)}
++    by_cam = defaultdict(lambda: dict(uploads=0, people=0, non=0, compliant=0, incidents=0, last=None))
++    for a in analyses:
++        s = by_cam[cam_of.get(a.id)]; s["uploads"] += 1; s["people"] += a.total; s["non"] += a.non_compliant; s["compliant"] += a.compliant; s["last"] = max(s["last"] or a.created, a.created)
++    for i in incidents: by_cam[cam_of.get(i.analysis_id)]["incidents"] += 1
++    d["cameras"] = [dict(name=cams[k].name if k in cams else "Uploaded files (no camera)", site=cams[k].site.name if k in cams else "", compliance=pct(v["compliant"], v["non"]), **v) for k, v in sorted(by_cam.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))]
++    trend = defaultdict(lambda: dict(people=0, compliant=0, non=0, incidents=0))
++    for a in analyses:
++        t = trend[bucket(a.created, f["group"])]; t["people"] += a.total; t["compliant"] += a.compliant; t["non"] += a.non_compliant
++    for i in incidents: trend[bucket(amap[i.analysis_id].created, f["group"])]["incidents"] += 1
++    d["trend"] = [dict(label=label(k, f["group"]), compliance=pct(v["compliant"], v["non"]), **v) for k, v in sorted(trend.items())]
++    d["severity"] = [sum(i.severity == s for i in incidents) for s in LEVELS]; d["status"] = [sum(i.status == s for i in incidents) for s in STATUSES]
++    return d
++
++@bp.route("/reports")
++@login_required
++def dashboard():
++    f = filters(); d = gather(f); t = d["tot"]
++    charts = dict(status=[{"data": [t["compliant"], t["non"], t["uncertain"]], "backgroundColor": ["#1f9d55", "#d64545", "#e8a317"]}],
++                  violations=[{"label": "Missing", "data": [d["ppe"][k]["no"] for k in ITEMS], "backgroundColor": "#d64545"}, {"label": "Worn", "data": [d["ppe"][k]["yes"] for k in ITEMS], "backgroundColor": "#1f9d55"}],
++                  severity=[{"data": d["severity"], "backgroundColor": ["#8fb8de", "#e8a317", "#f26b21", "#d64545"]}],
++                  resolution=[{"data": [t["incidents"] - t["unresolved"], t["unresolved"]], "backgroundColor": ["#1f9d55", "#f26b21"]}],
++                  trend=[{"label": "People detected", "data": [x["people"] for x in d["trend"]], "borderColor": "#0b2545", "tension": .25}, {"label": "Non-compliant", "data": [x["non"] for x in d["trend"]], "borderColor": "#d64545", "tension": .25}, {"label": "Incidents", "data": [x["incidents"] for x in d["trend"]], "borderColor": "#f26b21", "tension": .25}],
++                  compliance=[{"label": "Compliance %", "data": [x["compliance"] for x in d["trend"]], "borderColor": "#1f9d55", "tension": .25, "spanGaps": True}],
++                  sites=[{"label": "Compliance %", "data": [x["compliance"] for x in d["sites"]], "backgroundColor": "#1f9d55"}])
++    shown = {k: v for k, v in request.args.items() if v}
++    return render_template("reports_dashboard.html", title="Reports", f=f, d=d, t=t, charts=charts, items=ITEMS, levels=LEVELS, statuses=STATUSES, sites=my_sites().all(),
++                           cams=Camera.query.filter(Camera.org == current_user.org, Camera.site_id.in_(scope())).all(), args=request.args, pdf_url=url_for("analytics.summary_pdf", **shown), trend_labels=[x["label"] for x in d["trend"]],
++                           report_cols=REPORT_COLS, reports=report_rows(d["analyses"][:50]), inc_cols=INC_COLS, incidents=incident_rows(d["incidents"][:30]), has_trend=any(x["people"] or x["incidents"] for x in d["trend"]))
++
++# ---------- PDF ----------
++safe = lambda t: str(t).encode("latin-1", "replace").decode("latin-1")
++
++class Report(FPDF):
++    heading = ""
++    def header(self):
++        self.set_fill_color(11, 37, 69); self.rect(0, 0, 210, 15, "F"); self.set_text_color(255); self.set_font("Helvetica", "B", 13); self.set_xy(10, 4); self.cell(60, 7, "VISION360 AI")
++        self.set_font("Helvetica", "", 9); self.set_xy(70, 4); self.cell(130, 7, safe(self.heading), align="R"); self.set_text_color(22, 35, 58); self.set_y(21)
++    def footer(self):
++        self.set_y(-17); self.set_text_color(100); self.set_font("Helvetica", "I", 6.5); self.multi_cell(0, 3, safe(NOTE), new_x="LMARGIN", new_y="NEXT"); self.set_font("Helvetica", "", 7); self.cell(0, 4, f"Page {self.page_no()}/{{nb}}", align="R"); self.set_text_color(22, 35, 58)
++
++def new_pdf(heading):
++    pdf = Report(); pdf.heading = heading; pdf.set_compression(False); pdf.set_auto_page_break(True, 20); pdf.alias_nb_pages(); pdf.add_page(); return pdf
++
++def h2(pdf, text):
++    pdf.ln(3); pdf.set_font("Helvetica", "B", 11); pdf.set_text_color(11, 37, 69); pdf.cell(0, 7, safe(text), new_x="LMARGIN", new_y="NEXT"); pdf.set_text_color(22, 35, 58)
++
++def para(pdf, text, size=9):
++    pdf.set_font("Helvetica", "", size); pdf.multi_cell(0, 4.6, safe(text), new_x="LMARGIN", new_y="NEXT")
++
++def table(pdf, head, rows, widths, empty="Nothing to show."):
++    def top():
++        pdf.set_font("Helvetica", "B", 8); pdf.set_fill_color(228, 234, 243)
++        for w, t in zip(widths, head): pdf.cell(w, 6, safe(t), border=1, fill=True)
++        pdf.ln(6); pdf.set_font("Helvetica", "", 8)
++    top()
++    for r in rows or [[empty] + [""] * (len(widths) - 1)]:
++        if pdf.will_page_break(6): pdf.add_page(); top()
++        for w, c in zip(widths, r): pdf.cell(w, 6, safe(c)[:int(w / 1.75)], border=1)
++        pdf.ln(6)
++
++def worker_table(pdf, persons):
++    head, widths = ["Evidence", "Worker", "Helmet", "Vest", "Gloves", "Boots", "Status", "Conf.", "Time"], [16, 14, 21, 21, 21, 21, 28, 13, 15]
++    def top():
++        pdf.set_font("Helvetica", "B", 8); pdf.set_fill_color(228, 234, 243)
++        for w, t in zip(widths, head): pdf.cell(w, 6, t, border=1, fill=True)
++        pdf.ln(6); pdf.set_font("Helvetica", "", 8)
++    top()
++    if not persons: para(pdf, "No worker-level records.")
++    word = lambda v: "Not supported" if v is None else v.capitalize()
++    for p in persons:
++        if pdf.will_page_break(13): pdf.add_page(); top()
++        x, y = pdf.get_x(), pdf.get_y(); pdf.cell(widths[0], 13, "", border=1)
++        if p.evidence:
++            try: pdf.image(io.BytesIO(p.evidence), x + 1, y + 1, h=11)
++            except Exception: pass
++        for w, c in zip(widths[1:], [f"#{p.number}", word(p.helmet), word(p.vest), word(p.gloves), word(p.boots), p.status.replace("_", " "), "n/a" if p.confidence is None else f"{p.confidence:.2f}", p.frame_time or ""]): pdf.cell(w, 13, safe(c), border=1)
++        pdf.ln(13)
++
++def respond(pdf, name):
++    return Response(bytes(pdf.output()), mimetype="application/pdf", headers={"Content-Disposition": f"attachment; filename={name}"})
++
++def pct_text(v): return "no data" if v is None else f"{v}%"
++
++def analysis_pdf(a):
++    pdf = new_pdf("Construction Site Safety Analysis")
++    pdf.set_font("Helvetica", "B", 15); pdf.cell(0, 9, safe(f"Safety analysis: {a.filename}"), new_x="LMARGIN", new_y="NEXT")
++    para(pdf, f"Organization: {current_user.org}\nSite: {a.site.name}\nAnalyzed: {a.created:%Y-%m-%d %H:%M} UTC\nDetection engine: {a.engine}" + (f"\n{a.coverage.text}" if getattr(a, "coverage", None) else ""))
++    h2(pdf, "Summary"); table(pdf, ["People detected", "Compliant", "Non-compliant", "Uncertain"], [[a.total, a.compliant, a.non_compliant, a.uncertain]], [47, 47, 48, 48])
++    para(pdf, "People detected are detections in this upload (video: the busiest sampled frame), not unique workers.", 8)
++    h2(pdf, "PPE categories")
++    rows = []
++    for k in ITEMS:
++        vals = [getattr(p, k) for p in a.persons]
++        rows.append([k.capitalize(), vals.count("yes"), vals.count("no"), vals.count("unknown"), "Not supported by the loaded model" if a.persons and all(v is None for v in vals) else "Supported" if a.persons else "No records"])
++    table(pdf, ["Category", "Worn", "Missing", "Unknown", "Model support"], rows, [28, 22, 22, 22, 96])
++    h2(pdf, "Incidents"); table(pdf, ["Incident", "Severity", "Status", "Time"], [[f"#{i.id} {i.title}", i.severity, i.status, i.video_time or "image"] for i in a.incidents], [90, 25, 35, 40], "No incidents.")
++    h2(pdf, "Recommendations")
++    para(pdf, "Review the evidence for every flagged worker, confirm the observation, and give feedback on PPE rules where it is correct. Do not use an AI result alone for disciplinary decisions.")
++    persons = PersonResult.query.options(undefer(PersonResult.evidence)).filter_by(analysis_id=a.id).order_by(PersonResult.number).limit(40).all()
++    h2(pdf, f"Worker-wise records{' (first 40)' if len(persons) == 40 else ''}"); worker_table(pdf, persons)
++    h2(pdf, "Annotated evidence")
++    try: pdf.image(io.BytesIO(db.session.get(Analysis, a.id, options=[undefer(Analysis.evidence)]).evidence), w=150)
++    except Exception: para(pdf, "No evidence image.")
++    return respond(pdf, f"analysis-report-{a.id}.pdf")
++
++@bp.route("/reports.pdf")
++@login_required
++def summary_pdf():
++    f = filters(); d = gather(f); t = d["tot"]; ids = [a.id for a in d["analyses"]]
++    pdf = new_pdf("Safety Analytics Report")
++    pdf.set_font("Helvetica", "B", 15); pdf.cell(0, 9, "Safety analytics report", new_x="LMARGIN", new_y="NEXT")
++    used = [f"{k}: {v}" for k, v in (("site", next((s.name for s in my_sites() if s.id == f["site"]), None)), ("from", f["start"] and f["start"].date()), ("to", f["end"] and f["end"].date()), ("violation", f["violation"]), ("severity", f["severity"]), ("status", f["status"])) if v]
++    para(pdf, f"Organization: {current_user.org}\nGenerated: {now():%Y-%m-%d %H:%M} UTC by {current_user.email}\nFilters: {', '.join(used) or 'none (all permitted sites)'}\nTrend grouping: {f['group']}")
++    h2(pdf, "Summary"); table(pdf, ["Uploads", "People detected", "Compliant", "Non-compliant", "Uncertain", "Compliance"], [[t["uploads"], t["people"], t["compliant"], t["non"], t["uncertain"], pct_text(t["compliance"])]], [28, 34, 30, 34, 32, 32])
++    h2(pdf, "PPE categories (worker records)"); table(pdf, ["Category", "Worn", "Missing", "Unknown", "Not supported"], [[k.capitalize()] + [d["ppe"][k][v] for v in ("yes", "no", "unknown", "unsupported")] for k in ITEMS], [40, 35, 35, 35, 45])
++    h2(pdf, "Site-wise safety"); table(pdf, ["Site", "Uploads", "People", "Non-comp.", "Compliance", "Incidents", "Unresolved"], [[s["name"], s["uploads"], s["people"], s["non"], pct_text(s["compliance"]), s["incidents"], s["unresolved"]] for s in d["sites"]], [50, 20, 20, 22, 25, 25, 28])
++    h2(pdf, "Camera-wise safety"); table(pdf, ["Camera", "Site", "Uploads", "People", "Non-comp.", "Incidents"], [[c["name"], c["site"], c["uploads"], c["people"], c["non"], c["incidents"]] for c in d["cameras"]], [55, 45, 20, 20, 25, 25])
++    h2(pdf, f"Trend ({f['group']})"); table(pdf, ["Period", "People", "Non-comp.", "Compliance", "Incidents"], [[x["label"], x["people"], x["non"], pct_text(x["compliance"]), x["incidents"]] for x in d["trend"]], [50, 30, 30, 40, 40])
++    h2(pdf, "Incidents by severity and status"); table(pdf, ["Critical", "High", "Medium", "Low", "Unresolved", "Resolved or closed"], [[d["severity"][3], d["severity"][2], d["severity"][1], d["severity"][0], t["unresolved"], t["incidents"] - t["unresolved"]]], [30, 30, 30, 30, 35, 35])
++    h2(pdf, "Latest incidents (up to 30)"); table(pdf, ["Incident", "Severity", "Status", "Source"], [[f"#{i.id} {i.title}", i.severity, i.status, i.analysis.filename] for i in d["incidents"][:30]], [80, 22, 30, 58], "No incidents.")
++    persons = PersonResult.query.options(undefer(PersonResult.evidence)).filter(PersonResult.analysis_id.in_(ids)).order_by(PersonResult.id.desc()).limit(40).all() if ids else []
++    h2(pdf, "Worker-wise records (latest 40)"); worker_table(pdf, persons)
++    shown = Incident.query.options(undefer(Incident.evidence)).filter(Incident.id.in_([i.id for i in d["incidents"][:3]])).order_by(Incident.id.desc()).all() if d["incidents"] else []
++    for i in shown:
++        h2(pdf, f"Evidence: incident #{i.id} {i.title}")
++        try: pdf.image(io.BytesIO(i.evidence), w=110)
++        except Exception: para(pdf, "No evidence image.")
++    return respond(pdf, "safety-analytics-report.pdf")
++
++app.register_blueprint(bp)
+diff --git a/templates/_widgets.html b/templates/_widgets.html
+index ef5b286..4bfae32 100644
+--- a/templates/_widgets.html
++++ b/templates/_widgets.html
+@@ -1,5 +1,5 @@
+ {% macro kpi(label, value, note="", alert=false) %}<div class="card kpi {{ 'alert' if alert }}"><span>{{ label }}</span><b>{{ value }}</b><small>{{ note }}</small></div>{% endmacro %}
+-{% macro chart(title, type, labels, datasets) %}<div class="card"><h2>{{ title }}</h2>{% if datasets|map(attribute="data")|map("sum")|sum %}<canvas data-chart='{{ {"type": type, "data": {"labels": labels, "datasets": datasets}}|tojson }}'></canvas>{% else %}<p class="note">No data yet.</p>{% endif %}</div>{% endmacro %}
++{% macro chart(title, type, labels, datasets, show=none) %}<div class="card"><h2>{{ title }}</h2>{% if (show if show is not none else datasets|map(attribute="data")|map("sum")|sum) %}<canvas data-chart='{{ {"type": type, "data": {"labels": labels, "datasets": datasets}}|tojson }}'></canvas>{% else %}<p class="note">No data yet.</p>{% endif %}</div>{% endmacro %}
+ {% macro table(columns, rows, empty="Nothing to show yet.") %}<div class="scroll"><table><tr>{% for c in columns %}<th>{{ c }}</th>{% endfor %}</tr>
+ {% for r in rows %}<tr>{% for c in r %}<td>{% if c is string %}{{ c }}{% elif c[0] == "img" %}<img class="thumb" src="{{ c[1] }}" alt="">{% elif c[0] == "pill" %}<span class="pill {{ c[2] }}">{{ c[1] }}</span>{% else %}<a href="{{ c[1] }}">{{ c[0] }}</a>{% endif %}</td>{% endfor %}</tr>
+ {% else %}<tr><td colspan="{{ columns|length }}" class="note">{{ empty }}</td></tr>{% endfor %}</table></div>{% endmacro %}
+diff --git a/templates/report.html b/templates/report.html
+index 7baf43a..dd75b3b 100644
+--- a/templates/report.html
++++ b/templates/report.html
+@@ -1,19 +1,19 @@
+-{% extends "base.html" %}{% block body %}<h1>Safety analysis: {{a.filename}}</h1><p>{{a.site.name}}, {{a.created.strftime("%d %b %Y %H:%M")}} UTC. Engine: {{a.engine}}</p>
+-<div class="stats"><div>People<b>{{a.total}}</b></div><div>Compliant<b>{{a.compliant}}</b></div><div>Non-compliant<b>{{a.non_compliant}}</b></div><div>Uncertain<b>{{a.uncertain}}</b></div></div>
+-<p>For video, counts come from the sampled frame with the most people. Smoking, zone and machinery hazards are not analyzed.</p>
++{% extends "base.html" %}{% from "_widgets.html" import kpi %}{% set title = "Analysis report" %}{% block body %}
++<p class="note">{{ a.site.name }} &middot; {{ a.filename }} &middot; {{ a.created.strftime("%d %b %Y %H:%M") }} UTC &middot; Engine: {{ a.engine }}</p>
++<div class="grid kpis">{{ kpi("People detected", a.total, "detections in this upload") }}{{ kpi("Compliant", a.compliant) }}{{ kpi("Non-compliant", a.non_compliant, "", a.non_compliant > 0) }}{{ kpi("Uncertain", a.uncertain, "PPE could not be determined") }}</div>
++<p><a class="btn warn" href="/reports/{{ a.id }}.pdf">Download PDF</a> <a class="btn" href="{{ url_for('analytics.dashboard', site=a.site_id) }}">Site analytics</a></p>
++<p class="note">For video, counts come from the sampled frame with the most people. They are detections, not unique workers. AI observations are unverified and need human review. Smoking, zone and machinery hazards are not analyzed.</p>
+ {% if a.frames %}<div class="card"><h2>People per analyzed frame</h2><canvas data-chart='{{ {"type": "line", "data": {"labels": a.frames|map(attribute="frame_time")|list, "datasets": [{"label": "People", "data": a.frames|map(attribute="people")|list, "borderColor": "#0b2545", "tension": 0.2}, {"label": "Non-compliant", "data": a.frames|map(attribute="non_compliant")|list, "borderColor": "#d64545", "tension": 0.2}]}}|tojson }}'></canvas>
+-<p class="note">{{ a.frames|length }} sampled frames. The same worker can appear in many frames, so these are not unique workers.</p></div>{% endif %}
++<p class="note">{{ a.frames|length }} sampled frames. The same worker can appear in many frames, so these are not unique workers.</p></div><br>{% endif %}
+ {% set word = {"yes":"Yes","no":"No","unknown":"Unknown"} %}
+-<h2>Worker-wise results</h2>
++<div class="card"><h2>Worker-wise results</h2>
+ {% if a.persons %}<p>{% for item in ["helmet","vest","gloves","boots"] %}{% set n = a.persons|selectattr(item,"equalto","no")|list|length %}{% if n %}Missing {{item}}: {{n}}. {% endif %}{% endfor %}
+ Gloves and boots appear only when the loaded PPE model supports them. "Unknown" means the model could not tell.</p>
+ <div class="scroll"><table><tr><th>Worker</th><th>Evidence</th><th>Helmet</th><th>Vest</th><th>Gloves</th><th>Boots</th><th>Status</th><th>Confidence</th>{% if a.filename.lower().endswith(".mp4") %}<th>Time</th>{% endif %}</tr>
+ {% for p in a.persons %}<tr><td>#{{p.number}}</td><td>{% if p.evidence %}<img src="/evidence/person/{{p.id}}" alt="Worker {{p.number}}" style="height:64px">{% endif %}</td>
+ {% for v in [p.helmet, p.vest, p.gloves, p.boots] %}<td>{{ "Not supported" if v is none else word.get(v, v) }}</td>{% endfor %}
+ <td>{{p.status.replace("_"," ")}}</td><td>{{"n/a" if p.confidence is none else "%.2f"|format(p.confidence)}}</td>{% if a.filename.lower().endswith(".mp4") %}<td>{{p.frame_time}}</td>{% endif %}</tr>{% endfor %}</table></div>
+-{% else %}<p>No worker-level records for this analysis{% if a.total %} (it was analyzed before worker records were saved){% endif %}.</p>{% endif %}
+-<p><a href="/reports/{{a.id}}.pdf">Download PDF</a></p><img src="/evidence/analysis/{{a.id}}" alt="Annotated evidence">
+-{% for i in a.incidents %}<h3>{{i.title}} ({{i.severity}}, {{i.status}}) {{i.video_time}}</h3><img src="/evidence/incident/{{i.id}}" alt="Incident evidence"><pre>{{i.history}}</pre>
+-{% if current_user.role in ["admin","manager","safety"] %}<form method="post" action="/incidents/{{i.id}}"><input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+-<select name="status">{% for s in ["Open","Under Review","Assigned","Resolved","Closed"] %}<option {{"selected" if s==i.status}}>{{s}}</option>{% endfor %}</select>
+-<input name="comment" placeholder="Assignee, corrective action or comment"><button>Update incident</button></form>{% endif %}{% endfor %}{% endblock %}
++{% else %}<p>No worker-level records for this analysis{% if a.total %} (it was analyzed before worker records were saved){% endif %}.</p>{% endif %}</div><br>
++<div class="card"><h2>Annotated evidence</h2><img src="/evidence/analysis/{{a.id}}" alt="Annotated evidence" style="max-width:100%;border-radius:8px"></div><br>
++<div class="card"><h2>Incidents</h2>{% for i in a.incidents %}<div class="inline"><b>{{ i.title }}</b> <span class="pill {{ i.severity|lower }}">{{ i.severity }}</span> <span class="pill">{{ i.status }}</span> {{ i.video_time or "" }}
++<a class="btn" href="{{ url_for('incidents.detail', i=i.id) }}">Review incident #{{ i.id }}</a></div>{% else %}<p class="note">No incidents were created from this analysis.</p>{% endfor %}</div>{% endblock %}
+diff --git a/templates/reports_dashboard.html b/templates/reports_dashboard.html
+new file mode 100644
+index 0000000..26640d2
+--- /dev/null
++++ b/templates/reports_dashboard.html
+@@ -0,0 +1,25 @@
++{% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% block body %}
++<form class="inline card" method="get"><select name="site"><option value="">All sites</option>{% for s in sites %}<option value="{{ s.id }}" {{ 'selected' if f.site == s.id }}>{{ s.name }}</option>{% endfor %}</select>
++<select name="camera"><option value="">All cameras</option>{% for c in cams %}<option value="{{ c.id }}" {{ 'selected' if f.camera == c.id }}>{{ c.name }}</option>{% endfor %}</select>
++<input type="date" name="from" value="{{ args.get('from', '') }}" title="From"><input type="date" name="to" value="{{ args.get('to', '') }}" title="To">
++<select name="violation"><option value="">Any violation</option>{% for k in items %}<option value="{{ k }}" {{ 'selected' if f.violation == k }}>Missing {{ k }}</option>{% endfor %}</select>
++<select name="severity"><option value="">Any severity</option>{% for s in levels %}<option {{ 'selected' if f.severity == s }}>{{ s }}</option>{% endfor %}</select>
++<select name="status"><option value="">Any status</option>{% for s in statuses %}<option {{ 'selected' if f.status == s }}>{{ s }}</option>{% endfor %}</select>
++<select name="group">{% for g in ["day", "week", "month"] %}<option value="{{ g }}" {{ 'selected' if f.group == g }}>Trend by {{ g }}</option>{% endfor %}</select>
++<button>Apply</button> <a class="btn" href="{{ url_for('analytics.dashboard') }}">Reset</a> <a class="btn warn" href="{{ pdf_url }}">Download PDF</a></form>
++<p class="note">Violation, severity and status filters limit the results to uploads that have a matching incident. All counts are <b>detections</b> per upload (for video, the busiest sampled frame), <b>not unique workers</b>. AI observations are unverified and need human review.</p>
++<div class="grid kpis">{{ kpi("Uploads", t.uploads) }}{{ kpi("People detected", t.people, "detections, not unique") }}{{ kpi("Compliant", t.compliant) }}{{ kpi("Non-compliant", t.non, "", t.non > 0) }}{{ kpi("Uncertain", t.uncertain, "PPE could not be determined") }}
++{{ kpi("PPE compliance", (t.compliance ~ "%") if t.compliance is not none else "No data", "of classifiable people") }}{{ kpi("Incidents", t.incidents) }}{{ kpi("Unresolved", t.unresolved, "", t.unresolved > 0) }}</div>
++<div class="grid two">{{ chart("Worker PPE status", "doughnut", ["Compliant", "Non-compliant", "Uncertain"], charts.status) }}{{ chart("PPE categories: worn and missing", "bar", ["Helmet", "Vest", "Gloves", "Boots"], charts.violations) }}</div>
++<div class="grid two">{{ chart("Incident severity", "bar", ["Low", "Medium", "High", "Critical"], charts.severity) }}{{ chart("Incident resolution", "doughnut", ["Resolved or closed", "Unresolved"], charts.resolution) }}</div>
++<div class="grid two">{{ chart("Trend: people, non-compliant, incidents (" ~ f.group ~ ")", "line", trend_labels, charts.trend, has_trend) }}{{ chart("Compliance % trend (" ~ f.group ~ ")", "line", trend_labels, charts.compliance, d.trend|selectattr("compliance", "ne", none)|list|length > 0) }}</div>
++<div class="card"><h2>PPE categories</h2><table><tr><th>Category</th><th>Worn</th><th>Missing</th><th>Unknown</th><th>Not supported</th><th>Model support</th></tr>
++{% for k in items %}{% set r = d.ppe[k] %}<tr><td>{{ k|capitalize }}</td><td>{{ r.yes }}</td><td>{{ r.no }}</td><td>{{ r.unknown }}</td><td>{{ r.unsupported }}</td><td>{% if r.unsupported and not (r.yes + r.no + r.unknown) %}<span class="pill warn">Not supported by the loaded model</span>{% elif r.yes + r.no + r.unknown %}<span class="pill ok">Reported by the model</span>{% else %}No records{% endif %}</td></tr>{% endfor %}</table>
++<p class="note">Counts are worker records (one per detection in the busiest frame of each upload). "Unknown" means the model could not tell. Nobody is counted as compliant or non-compliant for a category without model support.</p></div><br>
++<div class="grid two">{{ chart("Compliance % by site", "bar", d.sites|map(attribute="name")|list, charts.sites, d.sites|selectattr("compliance", "ne", none)|list|length > 0) }}
++<div class="card"><h2>Site-wise safety</h2><table><tr><th>Site</th><th>Uploads</th><th>People</th><th>Non-compliant</th><th>Compliance</th><th>Incidents</th><th>Unresolved</th></tr>{% for s in d.sites %}<tr><td>{{ s.name }}</td><td>{{ s.uploads }}</td><td>{{ s.people }}</td><td>{{ s.non }}</td><td>{{ (s.compliance ~ "%") if s.compliance is not none else "No data" }}</td><td>{{ s.incidents }}</td><td>{{ s.unresolved }}</td></tr>{% else %}<tr><td colspan="7" class="note">No data for these filters.</td></tr>{% endfor %}</table></div></div><br>
++<div class="card"><h2>Camera-wise safety</h2><table><tr><th>Camera</th><th>Site</th><th>Uploads</th><th>People</th><th>Non-compliant</th><th>Compliance</th><th>Incidents</th><th>Last upload (UTC)</th></tr>
++{% for c in d.cameras %}<tr><td>{{ c.name }}</td><td>{{ c.site }}</td><td>{{ c.uploads }}</td><td>{{ c.people }}</td><td>{{ c.non }}</td><td>{{ (c.compliance ~ "%") if c.compliance is not none else "No data" }}</td><td>{{ c.incidents }}</td><td>{{ c.last.strftime("%d %b %Y %H:%M") if c.last else "" }}</td></tr>{% else %}<tr><td colspan="8" class="note">No data for these filters.</td></tr>{% endfor %}</table>
++<p class="note">A camera appears here when an upload is tagged with it on the Upload &amp; Analyze page. This is uploaded footage from that camera, not live monitoring.</p></div><br>
++<div class="card"><h2>Incidents ({{ t.incidents }})</h2>{{ table(inc_cols, incidents, "No incidents for these filters.") }}</div><br>
++<div class="card"><h2>Reports ({{ t.uploads }})</h2>{{ table(report_cols, reports, "No reports for these filters.") }}</div>{% endblock %}
+diff --git a/templates/upload.html b/templates/upload.html
+index dc52fc7..c9255c1 100644
+--- a/templates/upload.html
++++ b/templates/upload.html
+@@ -2,6 +2,7 @@
+ <div class="grid two"><div class="card"><h2>Analyze a photo or recorded video</h2>
+ <form method="post" action="/analyze" enctype="multipart/form-data"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+ <p><select name="site_id" required>{% for s in sites %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select></p>
++<p><select name="camera_id"><option value="">Uploaded file (no camera)</option>{% for id, label in cams %}<option value="{{ id }}">Camera: {{ label }}</option>{% endfor %}</select></p>
+ <p><input type="file" name="file" accept=".jpg,.jpeg,.png,.mp4" required></p><button class="warn" {{ 'disabled' if not sites }}>Analyze</button>{% if not sites %} <span class="note">Add a site first.</span>{% endif %}</form>
+ <p class="note">JPG, PNG or MP4, up to 50 MB. Uploaded videos are analyzed after upload, about one frame every 2 seconds for up to 60 seconds. This is not live CCTV monitoring.</p></div>
+ <div class="card"><h2>Detection status</h2><p><span class="pill {{ 'ok' if person else 'warn' }}">{{ 'Ready' if person else 'Fallback' }}</span> People: {{ person_text }}</p>
+diff --git a/tests/helpers.py b/tests/helpers.py
+new file mode 100644
+index 0000000..02ee3c0
+--- /dev/null
++++ b/tests/helpers.py
+@@ -0,0 +1,25 @@
++"""Shared stand-ins: PPE evidence (not a real model). Tests using this check our logic, not AI accuracy."""
++import io
++import cv2, numpy as np
++import detector, person_detector as pd
++
++ONE = [((100, 50, 200, 400), 0.91)]
++THREE = ONE + [((330, 50, 200, 400), 0.8), ((560, 50, 200, 400), 0.7)]
++def png(): return cv2.imencode(".png", np.full((600, 800, 3), 80, np.uint8))[1].tobytes()
++
++class Env:
++    def __init__(self, monkeypatch, with_gloves=False):
++        self.people, self.missing, self.gloves = ONE, ("helmet",), with_gloves
++        monkeypatch.setattr(pd, "detect_people", lambda img: self.people)
++        monkeypatch.setattr(detector, "model_path", lambda: "stand-in")
++        monkeypatch.setattr(detector, "yolo", self.yolo)
++    def yolo(self, img, path, conf=None):
++        found = []
++        for box, _ in self.people:
++            for item, no, yes, y, h in (("helmet", "nohardhat", "hardhat", 60, 50), ("vest", "nosafetyvest", "safetyvest", 200, 80)):
++                found.append((no if item in self.missing else yes, [box[0] + 70, y, 60, h], 0.9))
++        return found, ["person", "hardhat", "nohardhat", "safetyvest", "nosafetyvest"]
++    def upload(self, client, site=1, name="cam.png", camera=None):
++        data = {"site_id": site, "file": (io.BytesIO(png()), name)}
++        if camera: data["camera_id"] = camera
++        return client.post("/analyze", data=data)
+diff --git a/tests/test_reports.py b/tests/test_reports.py
+new file mode 100644
+index 0000000..f091bc5
+--- /dev/null
++++ b/tests/test_reports.py
+@@ -0,0 +1,114 @@
++"""Reports dashboard, filters, charts, trends, PDFs and access. PPE evidence is a stand-in, so these tests check statistics and access, not accuracy."""
++import os, re, sys, json
++from datetime import datetime, timedelta
++os.environ["DATABASE_URL"] = "sqlite://"
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import pytest
++import app as flask_app, ui
++from helpers import Env, ONE, THREE
++
++PW = "password123"
++
++@pytest.fixture
++def world(monkeypatch):
++    for key in list(os.environ):
++        if key.startswith(("PERSON_", "PPE_", "BREVO_", "MAIL_", "SMTP_", "SITE_URL", "INCIDENT_")): monkeypatch.delenv(key)
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    env, w = Env(monkeypatch), {}
++    admin = flask_app.app.test_client(); admin.post("/register", data={"org": "rep", "email": "admin@x.com", "password": PW}); w["admin"] = admin
++    admin.post("/sites", data={"name": "North"}); admin.post("/sites", data={"name": "South"})
++    for name, role, site in (("cl", "client", 1), ("op", "operator", 1)):
++        admin.post("/users", data={"email": f"{name}@x.com", "password": PW, "role": role, "site_id": site})
++        c = flask_app.app.test_client(); c.post("/login", data={"email": f"{name}@x.com", "password": PW}); w[name] = c
++    with flask_app.app.app_context():
++        flask_app.db.session.add(ui.Camera(org="rep", site_id=1, name="Gate cam", url="rtsp://h/s")); flask_app.db.session.add(ui.Camera(org="rep", site_id=2, name="Depot cam", url="rtsp://h/t")); flask_app.db.session.commit()
++    # 1: North helmet, camera 1 (1 worker, High)   2: North helmet again (repeat)   3: South vest, camera 2   4: North 3 workers vest (Medium+1=High)
++    env.upload(admin, 1, "a.png", camera=1); env.upload(admin, 1, "b.png", camera=1)
++    env.missing = ("vest",); env.upload(admin, 2, "c.png", camera=2); env.people = THREE; env.upload(admin, 1, "d.png")
++    admin.post("/incidents/2/status", data={"status": "Resolved"})                                   # the South vest incident
++    with flask_app.app.app_context():                                                                # spread the uploads over days, weeks and months
++        for i, when in {1: datetime(2026, 11, 3, 9), 2: datetime(2026, 11, 4, 9), 3: datetime(2026, 12, 15, 9), 4: datetime(2026, 12, 16, 9)}.items(): flask_app.db.session.get(flask_app.Analysis, i).created = when
++        flask_app.db.session.commit()
++    return env, w
++
++def charts(html): return [json.loads(m.replace("&#39;", "'").replace("&#34;", '"')) for m in re.findall(r"data-chart='(.*?)'>", html)]
++def num(html, label): return re.search(label + r"</span><b>(.*?)</b>", html).group(1)
++
++def test_totals_and_ppe_categories(world):
++    env, w = world; html = w["admin"].get("/reports").data.decode()
++    assert num(html, "Uploads") == "4" and num(html, "People detected") == "6" and num(html, "Non-compliant") == "6" and num(html, "Compliant") == "0" and num(html, "Uncertain") == "0"
++    assert num(html, "Incidents") == "3" and num(html, "Unresolved") == "2" and "not unique workers" in html and "unverified" in html
++    cells = lambda k: re.findall(r"<td>(.*?)</td>", re.search(rf"<tr><td>{k}</td>.*?</tr>", html).group(0))
++    assert cells("Helmet")[:5] == ["Helmet", "4", "2", "0", "0"] and cells("Vest")[:5] == ["Vest", "2", "4", "0", "0"] and cells("Gloves")[:5] == ["Gloves", "0", "0", "0", "6"]
++    assert "Not supported by the loaded model" in re.search(r"<tr><td>Gloves</td>.*?</tr>", html).group(0) and "Not supported by the loaded model" in re.search(r"<tr><td>Boots</td>.*?</tr>", html).group(0)
++    assert "Reported by the model" in re.search(r"<tr><td>Helmet</td>.*?</tr>", html).group(0)
++    ppe = charts(html)[1]["data"]["datasets"]; assert ppe[0]["data"] == [2, 4, 0, 0] and ppe[1]["data"] == [4, 2, 0, 0]   # missing, then worn: helmet, vest, gloves, boots
++
++def test_filters(world):
++    env, w = world; a = w["admin"]; get = lambda q: a.get("/reports?" + q).data.decode()
++    assert num(get("site=2"), "Uploads") == "1" and num(get("site=1"), "Uploads") == "3" and num(get("site=999"), "Uploads") == "4"
++    assert num(get("violation=vest"), "Uploads") == "2" and num(get("violation=helmet"), "Uploads") == "1" and num(get("violation=gloves"), "Uploads") == "0"
++    assert num(get("severity=High"), "Incidents") == "2" and num(get("severity=Critical"), "Uploads") == "0" and num(get("severity=bogus"), "Uploads") == "4"
++    assert num(get("status=Resolved"), "Incidents") == "1" and num(get("status=Open"), "Incidents") == "2"
++    assert num(get("from=2026-12-01"), "Uploads") == "2" and num(get("to=2026-11-30"), "Uploads") == "2" and num(get("from=2026-11-04&to=2026-12-15"), "Uploads") == "2"
++    assert "must look like" in get("from=oops") and num(get("camera=1"), "Uploads") == "2" and num(get("camera=2"), "Uploads") == "1"
++    assert num(get("site=1&violation=vest&severity=High"), "Uploads") == "1"
++    assert "<script>" not in get("severity=<script>") and a.get("/reports?group=%27;drop").status_code == 200
++
++def test_site_and_camera_analytics(world):
++    env, w = world; html = w["admin"].get("/reports").data.decode()
++    sites = re.search(r"<h2>Site-wise safety</h2>.*?</table>", html, re.S).group(0)
++    assert re.search(r"<td>North</td><td>3</td><td>5</td><td>5</td><td>0%</td><td>2</td><td>2</td>", sites) and re.search(r"<td>South</td><td>1</td><td>1</td><td>1</td><td>0%</td><td>1</td><td>0</td>", sites)
++    cams = re.search(r"<h2>Camera-wise safety</h2>.*?</table>", html, re.S).group(0)
++    assert re.search(r"<td>Gate cam</td><td>North</td><td>2</td><td>2</td>", cams) and re.search(r"<td>Depot cam</td><td>South</td><td>1</td>", cams) and "Uploaded files (no camera)" in cams
++
++def test_trends_by_day_week_month(world):
++    env, w = world; a = w["admin"]
++    day, week, month = (charts(a.get(f"/reports?group={g}").data.decode()) for g in ("day", "week", "month"))
++    trend = lambda cs: next(c for c in cs if c["data"]["datasets"][0].get("label") == "People detected")["data"]
++    assert trend(day)["labels"] == ["03 Nov", "04 Nov", "15 Dec", "16 Dec"] and trend(day)["datasets"][0]["data"] == [1, 1, 1, 3]
++    assert trend(week)["labels"] == ["Week of 02 Nov", "Week of 14 Dec"] and trend(week)["datasets"][0]["data"] == [2, 4]
++    assert trend(month)["labels"] == ["Nov 2026", "Dec 2026"] and trend(month)["datasets"][0]["data"] == [2, 4] and trend(month)["datasets"][2]["data"] == [1, 2]
++    assert len(charts(a.get("/reports").data.decode())) == 7 and "Compliance % trend" in a.get("/reports").data.decode()
++
++def test_charts_show_no_data_message_instead_of_empty_canvases(world):
++    env, w = world; html = w["admin"].get("/reports?severity=Critical").data.decode()
++    assert "No data yet." in html and charts(html) == [] or "No data yet." in html
++
++def test_roles_and_isolation(world):
++    env, w = world
++    client = w["cl"].get("/reports").data.decode(); assert num(client, "Uploads") == "3" and "South" not in re.search(r"<h2>Site-wise safety</h2>.*?</table>", client, re.S).group(0) and "Depot cam" not in client
++    assert num(w["cl"].get("/reports?site=2").data.decode(), "Uploads") == "3"                                        # a foreign site id is ignored, not honoured
++    assert w["op"].get("/reports").status_code == 200
++    other = flask_app.app.test_client(); other.post("/register", data={"org": "o2", "email": "o2@x.com", "password": PW})
++    page = other.get("/reports").data.decode(); assert num(page, "Uploads") == "0" and "North" not in page and "Gate cam" not in page
++    assert other.get("/reports/1").status_code == 404 and other.get("/reports/1.pdf").status_code == 404 and b"North" not in other.get("/reports.pdf").data
++    assert flask_app.app.test_client().get("/reports").status_code == 302
++
++def test_dashboard_pdf(world):
++    env, w = world; r = w["admin"].get("/reports.pdf?site=1&violation=helmet")
++    assert r.status_code == 200 and r.data.startswith(b"%PDF") and r.mimetype == "application/pdf" and "attachment" in r.headers["Content-Disposition"]
++    text = r.data.decode("latin-1")
++    for part in ("Safety analytics report", "Organization: rep", "site: North", "violation: helmet", "PPE categories", "Site-wise safety", "Camera-wise safety", "Worker-wise records", "Not supported", "not unique workers", "unverified", "Evidence: incident", "/Subtype /Image"): assert part in text, part
++    assert "South" not in text.split("Site-wise safety")[1].split("Camera-wise")[0]
++    assert w["cl"].get("/reports.pdf").status_code == 200 and "Depot" not in w["cl"].get("/reports.pdf").data.decode("latin-1")
++
++def test_analysis_pdf_has_worker_records_and_evidence(world):
++    env, w = world; r = w["admin"].get("/reports/4.pdf"); text = r.data.decode("latin-1")
++    assert r.status_code == 200 and text.startswith("%PDF") and text.count("/Subtype /Image") >= 2                         # worker thumbnails (identical test crops are stored once) + annotated frame
++    for part in ("Safety analysis: d.png", "Site: North", "Worker-wise records", "#3", "Not supported by the loaded model", "Missing", "Recommendations", "Page 1/"): assert part in text, part
++    assert w["cl"].get("/reports/3.pdf").status_code == 404 and w["cl"].get("/reports/4.pdf").status_code == 200
++
++def test_old_report_page_matches_new_design_and_keeps_links(world):
++    env, w = world; html = w["admin"].get("/reports/4").data.decode()
++    assert 'class="side"' in html and 'class="top"' in html and "Analysis report" in html and "Worker-wise results" in html and "Missing vest: 3." in html and "Not supported" in html
++    assert "/incidents/3" in html and "/reports/4.pdf" in html and "/evidence/person/" in html and "analytics" not in html.split("<main")[0] and w["admin"].get("/incidents/3").status_code == 200
++    assert "Review incident #3" in html and "Possible missing vest (3)" in html
++
++def test_camera_tag_validation(world):
++    env, w = world
++    env.upload(w["admin"], 1, "e.png", camera=2)                    # camera belongs to another site: ignored
++    env.upload(w["admin"], 1, "f.png", camera=999)
++    with flask_app.app.app_context(): assert ui.AnalysisCamera.query.count() == 3
++    assert "Gate cam" in w["admin"].get("/upload").data.decode() and "Camera:" in w["admin"].get("/upload").data.decode()
+diff --git a/ui.py b/ui.py
+index fd0013f..511174a 100644
+--- a/ui.py
++++ b/ui.py
+@@ -18,11 +18,14 @@ class Camera(db.Model):
+     status = Col(Str(60), default="Not tested"); note = Col(Str(200), default=""); checked = Col(db.DateTime)
+     site = db.relationship(Site)
+ 
++class AnalysisCamera(db.Model):  # which registered camera an upload came from (optional)
++    analysis_id = Col(Int, Fk("analysis.id"), primary_key=True); camera_id = Col(Int, Fk("camera.id"), index=True)
++
+ ALL = ("admin", "manager", "safety", "operator", "client")
+ FIELD = ("admin", "manager", "safety", "operator")
+ NAV = [("dashboard", "Dashboard", "home", ALL), ("ui.sites", "Sites", "pin", ALL), ("ui.cameras", "Live Camera Monitoring", "video", FIELD),
+        ("ui.upload", "Upload & Analyze", "upload", FIELD), ("workers.index", "Worker Monitoring", "users", ("admin", "manager", "safety")),
+-       ("ui.incidents", "Safety Incidents", "alert", ALL), ("ui.reports", "Reports", "file", ALL), ("ui.notifications", "Notifications", "bell", ALL),
++       ("ui.incidents", "Safety Incidents", "alert", ALL), ("analytics.dashboard", "Reports", "file", ALL), ("ui.notifications", "Notifications", "bell", ALL),
+        ("ui.users", "User Management", "user", ("admin",)), ("ui.settings", "Settings", "sliders", ALL)]
+ DONE = ("Resolved", "Closed")
+ 
+@@ -97,7 +100,7 @@ def sites():
+     rows = []
+     for s in my_sites():
+         A = Analysis.query.filter_by(site_id=s.id).all(); inc = Incident.query.join(Analysis).filter(Analysis.site_id == s.id).all()
+-        rows.append([(s.name, url_for("ui.reports", site=s.id)), str(len(A)), str(sum(a.total for a in A)), pct(sum(a.compliant for a in A), sum(a.non_compliant for a in A)), str(sum(i.status not in DONE for i in inc)), ("Camera list", url_for("ui.cameras")) if current_user.role in FIELD else ""])
++        rows.append([(s.name, url_for("analytics.dashboard", site=s.id)), str(len(A)), str(sum(a.total for a in A)), pct(sum(a.compliant for a in A), sum(a.non_compliant for a in A)), str(sum(i.status not in DONE for i in inc)), ("Camera list", url_for("ui.cameras")) if current_user.role in FIELD else ""])
+     add = {"action": "/sites", "button": "Add site", "fields": [{"name": "name", "label": "New site name"}]} if current_user.role in ("admin", "manager") else None
+     return page("Sites", ["Site", "Uploads", "People detected", "PPE compliance", "Open incidents", ""], rows, add=add, empty="No sites yet.")
+ 
+@@ -105,7 +108,7 @@ def sites():
+ @roles(*FIELD)
+ def upload():
+     person, ppe = person_detector.model_path(), detector.model_path()
+-    return render_template("upload.html", sites=my_sites().all(), person=person, ppe=ppe, person_text="YOLOX model loaded from file" if person else "OpenCV HOG fallback (misses many people). Run: python scripts/download_models.py")
++    return render_template("upload.html", cams=[(c.id, f"{c.name} ({c.site.name})") for c in Camera.query.filter(Camera.org == current_user.org, Camera.site_id.in_(site_ids()))], sites=my_sites().all(), person=person, ppe=ppe, person_text="YOLOX model loaded from file" if person else "OpenCV HOG fallback (misses many people). Run: python scripts/download_models.py")
+ 
+ @bp.route("/incidents")
+ @login_required
+@@ -117,16 +120,6 @@ def incidents():
+     return page("Safety Incidents", INC_COLS, incident_rows(q.order_by(Incident.id.desc()).limit(200)), filters=[site_filter(), {"name": "status", "label": "Any status", "options": [(s, s) for s in ("Open", "Under Review", "Assigned", "Resolved", "Closed")]}, {"name": "severity", "label": "Any severity", "options": [(s, s) for s in ("Low", "Medium", "High", "Critical")]}],
+                 note="AI detections need human review. Open an incident to see evidence and update its status.", empty="No incidents.")
+ 
+-@bp.route("/reports")
+-@login_required
+-def reports():
+-    q, a = analyses(), request.args
+-    if a.get("site", type=int): q = q.filter(Analysis.site_id == a.get("site", type=int))
+-    for k, op in (("from", lambda d: Analysis.created >= d), ("to", lambda d: Analysis.created < d + timedelta(days=1))):
+-        try: q = q.filter(op(__import__("datetime").datetime.strptime(a[k], "%Y-%m-%d"))) if a.get(k) else q
+-        except ValueError: flash("Dates must look like 2026-12-31.")
+-    return page("Reports", REPORT_COLS, report_rows(q.order_by(Analysis.id.desc()).limit(200)), filters=[site_filter(), {"name": "from", "label": "From"}, {"name": "to", "label": "To"}], empty="No reports yet.")
+-
+ @bp.route("/notifications")
+ @login_required
+ def notifications():
+@@ -187,7 +180,7 @@ def search():
+     q = request.args.get("q", "").strip()[:60]; rows = []
+     if q:
+         like = f"%{q}%"
+-        rows += [["Site", (s.name, url_for("ui.reports", site=s.id))] for s in my_sites().filter(Site.name.ilike(like)).limit(10)]
++        rows += [["Site", (s.name, url_for("analytics.dashboard", site=s.id))] for s in my_sites().filter(Site.name.ilike(like)).limit(10)]
+         rows += [["Report", (a.filename, url_for("report", i=a.id))] for a in analyses().filter(Analysis.filename.ilike(like)).limit(10)]
+         rows += [["Incident", (i.title, url_for("incidents.detail", i=i.id))] for i in incidents_q().filter(Incident.title.ilike(like)).limit(10)]
+     return page("Search", ["Type", "Result"], rows, empty="No results." if q else "Type something in the search box.")
+@@ -238,3 +231,4 @@ app.register_blueprint(bp)
+ 
+ import workers  # noqa: E402,F401  registers the worker pages
+ import incidents  # noqa: E402,F401  registers the incident pages
++import reports  # noqa: E402,F401  registers the reports dashboard

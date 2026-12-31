@@ -1,0 +1,284 @@
+diff --git a/app.py b/app.py
+index e2178fb..03ab5ca 100644
+--- a/app.py
++++ b/app.py
+@@ -42,6 +42,10 @@ class PersonResult(db.Model):  # one row per detected worker (new table; existin
+     helmet = Col(Str(10)); vest = Col(Str(10)); gloves = Col(Str(10)); boots = Col(Str(10))  # yes/no/unknown, NULL = not supported
+     x = Col(Int); y = Col(Int); w = Col(Int); h = Col(Int); evidence = db.deferred(Col(db.LargeBinary))
+     analysis = db.relationship(Analysis, backref=db.backref("persons", order_by="PersonResult.number"))
++class FrameResult(db.Model):  # one row per analyzed video frame (new table)
++    id = Col(Int, primary_key=True); analysis_id = Col(Fk("analysis.id"), index=True); frame_time = Col(Str(20))
++    people = Col(Int); compliant = Col(Int); non_compliant = Col(Int); uncertain = Col(Int)
++    analysis = db.relationship(Analysis, backref=db.backref("frames", order_by="FrameResult.id"))
+ class Incident(db.Model):
+     id = Col(Int, primary_key=True); analysis_id = Col(Fk("analysis.id")); title = Col(Str(150)); severity = Col(Str(20))
+     status = Col(Str(20), default="Open"); video_time = Col(Str(20)); history = Col(db.Text, default="")
+@@ -157,10 +161,11 @@ def crop(img, box, side=240):
+ @roles("admin", "manager", "safety", "operator")
+ def analyze():
+     site = my_sites().filter_by(id=request.form.get("site_id", type=int)).first_or_404()
+-    upload = request.files["file"]; peak = None; violations = {}; peak_img = peak_stamp = None
++    upload = request.files["file"]; peak = None; violations = {}; peak_img = peak_stamp = None; frame_stats = []
+     try:
+         for stamp, img in frames(upload):
+             r = detector.analyze(img)
++            frame_stats.append((stamp, [p["status"] for p in r["people"]]))
+             if peak is None or len(r["people"]) > len(peak["people"]): peak, peak_img, peak_stamp = r, img, stamp
+             for item in detector.REQUIRED:
+                 count = sum(p["ppe"].get(item) == "no" for p in r["people"])
+@@ -173,6 +178,10 @@ def analyze():
+     a = Analysis(site=site, filename=clip(Analysis, "filename", upload.filename), total=len(peak["people"]), compliant=count("compliant"),
+                  non_compliant=count("non_compliant"), uncertain=count("uncertain"), engine=clip(Analysis, "engine", peak["engine"]), evidence=peak["image"])
+     db.session.add(a)
++    if len(frame_stats) > 1 or frame_stats[0][0]:  # videos only
++        for stamp, states in frame_stats:
++            db.session.add(FrameResult(analysis=a, frame_time=stamp, people=len(states), compliant=states.count("compliant"),
++                                       non_compliant=states.count("non_compliant"), uncertain=states.count("uncertain")))
+     for p in peak["people"]:
+         db.session.add(PersonResult(analysis=a, number=p["number"], confidence=p["confidence"], status=p["status"], frame_time=peak_stamp,
+                                     x=p["box"][0], y=p["box"][1], w=p["box"][2], h=p["box"][3], evidence=crop(peak_img, p["box"]),
+diff --git a/templates/report.html b/templates/report.html
+index fac1417..7baf43a 100644
+--- a/templates/report.html
++++ b/templates/report.html
+@@ -1,6 +1,8 @@
+ {% extends "base.html" %}{% block body %}<h1>Safety analysis: {{a.filename}}</h1><p>{{a.site.name}}, {{a.created.strftime("%d %b %Y %H:%M")}} UTC. Engine: {{a.engine}}</p>
+ <div class="stats"><div>People<b>{{a.total}}</b></div><div>Compliant<b>{{a.compliant}}</b></div><div>Non-compliant<b>{{a.non_compliant}}</b></div><div>Uncertain<b>{{a.uncertain}}</b></div></div>
+ <p>For video, counts come from the sampled frame with the most people. Smoking, zone and machinery hazards are not analyzed.</p>
++{% if a.frames %}<div class="card"><h2>People per analyzed frame</h2><canvas data-chart='{{ {"type": "line", "data": {"labels": a.frames|map(attribute="frame_time")|list, "datasets": [{"label": "People", "data": a.frames|map(attribute="people")|list, "borderColor": "#0b2545", "tension": 0.2}, {"label": "Non-compliant", "data": a.frames|map(attribute="non_compliant")|list, "borderColor": "#d64545", "tension": 0.2}]}}|tojson }}'></canvas>
++<p class="note">{{ a.frames|length }} sampled frames. The same worker can appear in many frames, so these are not unique workers.</p></div>{% endif %}
+ {% set word = {"yes":"Yes","no":"No","unknown":"Unknown"} %}
+ <h2>Worker-wise results</h2>
+ {% if a.persons %}<p>{% for item in ["helmet","vest","gloves","boots"] %}{% set n = a.persons|selectattr(item,"equalto","no")|list|length %}{% if n %}Missing {{item}}: {{n}}. {% endif %}{% endfor %}
+diff --git a/templates/worker_detail.html b/templates/worker_detail.html
+new file mode 100644
+index 0000000..23699d5
+--- /dev/null
++++ b/templates/worker_detail.html
+@@ -0,0 +1,7 @@
++{% extends "base.html" %}{% from "_widgets.html" import table %}{% block body %}
++<div class="grid two"><div class="card"><h2>Evidence</h2>{% if p.evidence %}<img src="/evidence/person/{{ p.id }}" alt="Worker {{ p.number }}" style="max-width:100%;border-radius:8px">{% else %}<p class="note">No evidence image saved.</p>{% endif %}
++<p class="note">A cropped region of the analyzed frame. See the <a href="{{ url_for('report', i=a.id) }}">full annotated report</a>.</p></div>
++<div class="card"><h2>Detection record</h2>{{ table(["Field", "Value"], [["Detection number", "#" ~ p.number], ["Source", a.filename], ["Site", a.site.name], ["Analyzed (UTC)", when(a.created)], ["Video time", p.frame_time or "image"], ["Detection confidence", conf],
++["Helmet", p.helmet or "Not supported"], ["Vest", p.vest or "Not supported"], ["Gloves", p.gloves or "Not supported"], ["Boots", p.boots or "Not supported"], ["Overall status", p.status.replace("_", " ")], ["Box (x, y, width, height)", "%s, %s, %s, %s"|format(p.x, p.y, p.w, p.h)], ["Engine", a.engine]]) }}
++<p class="note">The status is an AI observation that needs human review. It does not identify the person and must not be used alone for disciplinary decisions.</p></div></div><br>
++<div class="card"><h2>Other detections in this analysis</h2><p>{% for s in siblings %}{% if s.id == p.id %}<b>#{{ s.number }}</b>{% else %}<a href="{{ url_for('workers.detail', i=s.id) }}">#{{ s.number }}</a>{% endif %} {% endfor %}</p><a class="btn" href="{{ url_for('workers.index') }}">Back to Worker Monitoring</a></div>{% endblock %}
+diff --git a/templates/workers.html b/templates/workers.html
+new file mode 100644
+index 0000000..cafafba
+--- /dev/null
++++ b/templates/workers.html
+@@ -0,0 +1,12 @@
++{% extends "base.html" %}{% from "_widgets.html" import kpi, chart %}{% block body %}
++<div class="grid kpis">{% for label, value in kpis %}{{ kpi(label, value, "", label.startswith("Missing") and value > 0) }}{% endfor %}</div>
++<form class="inline" method="get">{% for f in filters %}{% if f.options is defined %}<select name="{{ f.name }}"><option value="">{{ f.label }}</option>{% for v, t in f.options %}<option value="{{ v }}" {{ 'selected' if request.args.get(f.name) == v|string }}>{{ t }}</option>{% endfor %}</select>{% else %}<input type="date" name="{{ f.name }}" value="{{ request.args.get(f.name, '') }}" title="{{ f.label }}">{% endif %}{% endfor %}
++<button>Filter</button> <a class="btn warn" href="{{ url_for('workers.export', **args) }}">Download CSV</a></form>
++<p class="note">Each record is one detection in the busiest analyzed frame of an upload. A detection number is not an identity, and the same person may appear in several uploads. Gloves and boots are shown only when a model supports them.</p>
++<div class="grid two">{{ chart("Status of filtered records", "doughnut", ["Compliant", "Non-compliant", "Uncertain"], [{"data": status_counts, "backgroundColor": ["#1f9d55", "#d64545", "#e8a317"]}]) }}
++<div class="card"><h2>Records ({{ total }})</h2><p class="note">Page {{ page }} of {{ pages }}, {{ items|length }} shown.</p>
++{% if page > 1 %}<a class="btn" href="{{ prev }}">Previous</a>{% endif %} {% if page < pages %}<a class="btn" href="{{ nxt }}">Next</a>{% endif %}</div></div>
++<div class="card"><table><tr><th>Evidence</th><th>Worker</th><th>Source</th><th>Site</th><th>Helmet</th><th>Vest</th><th>Status</th><th>Confidence</th><th>Video time</th><th></th></tr>
++{% for p in items %}<tr><td>{% if p.evidence %}<img class="thumb" src="/evidence/person/{{ p.id }}" alt="">{% endif %}</td><td>#{{ p.number }}</td><td>{{ p.analysis.filename }}</td><td>{{ p.analysis.site.name }}</td>
++<td>{{ p.helmet or "Not supported" }}</td><td>{{ p.vest or "Not supported" }}</td><td><span class="pill {{ {'compliant': 'ok', 'non_compliant': 'bad'}.get(p.status, '') }}">{{ p.status.replace("_", " ") }}</span></td><td>{{ conf(p) }}</td><td>{{ p.frame_time or "" }}</td><td><a href="{{ url_for('workers.detail', i=p.id) }}">Details</a></td></tr>
++{% else %}<tr><td colspan="10" class="note">No worker records match.</td></tr>{% endfor %}</table></div>{% endblock %}
+diff --git a/tests/test_workers.py b/tests/test_workers.py
+new file mode 100644
+index 0000000..8a7175a
+--- /dev/null
++++ b/tests/test_workers.py
+@@ -0,0 +1,80 @@
++"""Worker Monitoring. Detections are stand-ins for the models, so these tests check storage, filtering and access, not accuracy."""
++import csv, io, os, sys
++os.environ["DATABASE_URL"] = "sqlite://"
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import cv2, numpy as np, pytest
++import app as flask_app, detector, person_detector as pd
++
++PW = "password123"
++PEOPLE = [((100, 50, 200, 400), 0.91), ((450, 60, 180, 380), 0.77)]
++def png(): return cv2.imencode(".png", np.full((600, 800, 3), 80, np.uint8))[1].tobytes()
++
++@pytest.fixture
++def world(monkeypatch):
++    for key in list(os.environ):
++        if key.startswith(("PERSON_", "PPE_")): monkeypatch.delenv(key)
++    monkeypatch.setattr(pd, "detect_people", lambda img: PEOPLE)
++    monkeypatch.setattr(detector, "model_path", lambda: "stand-in")
++    monkeypatch.setattr(detector, "yolo", lambda img, p, conf=None: ([("nohardhat", [170, 60, 60, 50], .9), ("safetyvest", [170, 200, 60, 80], .9)], ["person", "nohardhat", "hardhat", "safetyvest"]))
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    admin = flask_app.app.test_client(); admin.post("/register", data={"org": "wk", "email": "a@x.com", "password": PW})
++    admin.post("/sites", data={"name": "North"}); admin.post("/sites", data={"name": "South"})
++    admin.post("/users", data={"email": "c@x.com", "password": PW, "role": "client", "site_id": 1})
++    client = flask_app.app.test_client(); client.post("/login", data={"email": "c@x.com", "password": PW})
++    admin.post("/analyze", data={"site_id": 1, "file": (io.BytesIO(png()), "north.png")}); admin.post("/analyze", data={"site_id": 2, "file": (io.BytesIO(png()), "south.png")})
++    return admin, client
++
++def test_summary_counts_and_filters(world):
++    admin, _ = world
++    html = admin.get("/workers").data.decode()
++    assert "Worker records" in html and "<b>4</b>" in html and "Missing helmet" in html and "Download CSV" in html
++    assert "north.png" in admin.get("/workers?site=1").data.decode() and "south.png" not in admin.get("/workers?site=1").data.decode()
++    assert "<b>2</b>" in admin.get("/workers?helmet=no").data.decode()                       # worker 1 in each upload
++    assert "No worker records match" in admin.get("/workers?helmet=unsupported").data.decode()
++    assert "No worker records match" in admin.get("/workers?kind=video").data.decode() and "north.png" in admin.get("/workers?kind=image").data.decode()
++    assert "No worker records match" in admin.get("/workers?status=compliant").data.decode()
++    assert "No worker records match" in admin.get("/workers?to=2000-01-01").data.decode() and "must look like" in admin.get("/workers?from=bad").data.decode()
++    assert admin.get("/workers?status=<script>").status_code == 200 and "<script>" not in admin.get("/workers?status=<script>").data.decode()
++
++def test_pagination(world):
++    admin, _ = world
++    with flask_app.app.app_context():
++        for n in range(60): flask_app.db.session.add(flask_app.PersonResult(analysis_id=1, number=100 + n, status="uncertain"))
++        flask_app.db.session.commit()
++    first, second = admin.get("/workers").data.decode(), admin.get("/workers?page=2").data.decode()
++    assert "Page 1 of 2" in first and "Next" in first and "Previous" not in first and "Page 2 of 2" in second and "Previous" in second
++    assert admin.get("/workers?page=99").status_code == 200
++
++def test_detail_page_and_isolation(world):
++    admin, client = world
++    html = admin.get("/workers/1").data.decode()
++    assert "Worker detection #1" in html and "0.91" in html and "does not identify the person" in html and "/evidence/person/1" in html
++    other = flask_app.app.test_client(); other.post("/register", data={"org": "x", "email": "x@x.com", "password": PW})
++    assert other.get("/workers/1").status_code == 404 and other.get("/workers.csv").data.count(b"\n") == 1 and other.get("/workers/999").status_code == 404
++    assert client.get("/workers/1").status_code == 403 and client.get("/workers.csv").status_code == 403
++
++def test_csv_export_respects_filters_and_blocks_formula_injection(world):
++    admin, _ = world
++    rows = list(csv.reader(io.StringIO(admin.get("/workers.csv?site=1").data.decode())))
++    assert rows[0][0] == "report_id" and len(rows) == 3 and {r[1] for r in rows[1:]} == {"north.png"} and {r[5] for r in rows[1:]} == {"no", "unknown"} and rows[1][7] == "not supported"
++    with flask_app.app.app_context():
++        flask_app.db.session.get(flask_app.Analysis, 1).filename = "=HYPERLINK(1)"; flask_app.db.session.commit()
++    assert "'=HYPERLINK(1)" in admin.get("/workers.csv").data.decode() and admin.get("/workers.csv").mimetype == "text/csv"
++
++def test_video_frames_are_stored_and_charted(world, monkeypatch, tmp_path):
++    admin, _ = world
++    calls = iter(range(100))
++    monkeypatch.setattr(pd, "detect_people", lambda img: PEOPLE if next(calls) % 2 else PEOPLE[:1])
++    path = tmp_path / "v.mp4"; out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 2, (320, 240))
++    for _ in range(12): out.write(np.zeros((240, 320, 3), np.uint8))
++    out.release()
++    admin.post("/analyze", data={"site_id": 1, "file": (io.BytesIO(path.read_bytes()), "clip.mp4")})
++    with flask_app.app.app_context():
++        frames = flask_app.FrameResult.query.filter_by(analysis_id=3).order_by(flask_app.FrameResult.id).all()
++        assert [f.people for f in frames] == [1, 2, 1] and frames[1].frame_time == "00:02"
++        assert flask_app.FrameResult.query.filter(flask_app.FrameResult.analysis_id.in_([1, 2])).count() == 0   # images have no frame rows
++    page = admin.get("/reports/3").data.decode()
++    assert "People per analyzed frame" in page and "not unique workers" in page and "People per analyzed frame" not in admin.get("/reports/1").data.decode()
++    video = admin.get("/workers?kind=video").data.decode()
++    assert "clip.mp4" in video and "00:02" in video and "north.png" not in video      # records come from the busiest frame
+diff --git a/ui.py b/ui.py
+index 02a1892..29347f5 100644
+--- a/ui.py
++++ b/ui.py
+@@ -21,7 +21,7 @@ class Camera(db.Model):
+ ALL = ("admin", "manager", "safety", "operator", "client")
+ FIELD = ("admin", "manager", "safety", "operator")
+ NAV = [("dashboard", "Dashboard", "home", ALL), ("ui.sites", "Sites", "pin", ALL), ("ui.cameras", "Live Camera Monitoring", "video", FIELD),
+-       ("ui.upload", "Upload & Analyze", "upload", FIELD), ("ui.workers", "Worker Monitoring", "users", ("admin", "manager", "safety")),
++       ("ui.upload", "Upload & Analyze", "upload", FIELD), ("workers.index", "Worker Monitoring", "users", ("admin", "manager", "safety")),
+        ("ui.incidents", "Safety Incidents", "alert", ALL), ("ui.reports", "Reports", "file", ALL), ("ui.notifications", "Notifications", "bell", ALL),
+        ("ui.users", "User Management", "user", ("admin",)), ("ui.settings", "Settings", "sliders", ALL)]
+ DONE = ("Resolved", "Closed")
+@@ -101,17 +101,6 @@ def upload():
+     person, ppe = person_detector.model_path(), detector.model_path()
+     return render_template("upload.html", sites=my_sites().all(), person=person, ppe=ppe, person_text="YOLOX model loaded from file" if person else "OpenCV HOG fallback (misses many people). Run: python scripts/download_models.py")
+ 
+-@bp.route("/workers")
+-@roles("admin", "manager", "safety")
+-def workers():
+-    q = PersonResult.query.join(Analysis).filter(Analysis.site_id.in_(scope())); a = request.args
+-    if a.get("site", type=int): q = q.filter(Analysis.site_id == a.get("site", type=int))
+-    if a.get("status"): q = q.filter(PersonResult.status == a["status"])
+-    rows = [[("img", f"/evidence/person/{p.id}") if p.evidence else "", f"#{p.number}", (p.analysis.filename, url_for("report", i=p.analysis_id)), p.analysis.site.name, p.helmet or "Not supported", p.vest or "Not supported", pill(p.status), "n/a" if p.confidence is None else f"{p.confidence:.2f}", p.frame_time or ""]
+-            for p in q.order_by(PersonResult.id.desc()).limit(200)]
+-    return page("Worker Monitoring", ["Evidence", "Worker", "Source", "Site", "Helmet", "Vest", "Status", "Confidence", "Video time"], rows, note="Records come from the busiest analyzed frame of each upload. They are detections, not identified people or unique workers.",
+-                filters=[site_filter(), {"name": "status", "label": "Any status", "options": [("compliant", "Compliant"), ("non_compliant", "Non-compliant"), ("uncertain", "Uncertain")]}], empty="No worker records yet.")
+-
+ @bp.route("/incidents")
+ @login_required
+ def incidents():
+@@ -230,3 +219,5 @@ def test_camera(i):
+     cam.checked = now(); db.session.commit(); return redirect(url_for("ui.cameras"))
+ 
+ app.register_blueprint(bp)
++
++import workers  # noqa: E402,F401  registers the worker pages
+diff --git a/workers.py b/workers.py
+new file mode 100644
+index 0000000..f64fab0
+--- /dev/null
++++ b/workers.py
+@@ -0,0 +1,72 @@
++"""Worker Monitoring: filtered list, summary, detail page and CSV export. Detections only, never identities."""
++import csv, io
++from datetime import datetime, timedelta
++from flask import Blueprint, Response, abort, flash, render_template, request, url_for
++from sqlalchemy import func
++from app import app, db, roles, owned, Analysis, PersonResult
++from ui import scope, site_filter, when
++
++bp = Blueprint("workers", __name__)
++STAFF = ("admin", "manager", "safety")
++STATUS = [("compliant", "Compliant"), ("non_compliant", "Non-compliant"), ("uncertain", "Uncertain")]
++PPE = [("yes", "Yes"), ("no", "No"), ("unknown", "Unknown"), ("unsupported", "Not supported")]
++PER_PAGE = 50
++
++def day(text):
++    try: return datetime.strptime(text, "%Y-%m-%d") if text else None
++    except ValueError: flash("Dates must look like 2026-12-31."); return None
++
++def filtered():
++    a = request.args
++    q = PersonResult.query.join(Analysis).filter(Analysis.site_id.in_(scope()))
++    if a.get("site", type=int): q = q.filter(Analysis.site_id == a.get("site", type=int))
++    if a.get("status") in dict(STATUS): q = q.filter(PersonResult.status == a["status"])
++    for k in ("helmet", "vest"):
++        col = getattr(PersonResult, k)
++        if a.get(k) == "unsupported": q = q.filter(col.is_(None))
++        elif a.get(k) in ("yes", "no", "unknown"): q = q.filter(col == a[k])
++    if a.get("kind") == "video": q = q.filter(Analysis.filename.ilike("%.mp4"))
++    elif a.get("kind") == "image": q = q.filter(~Analysis.filename.ilike("%.mp4"))
++    start, end = day(a.get("from")), day(a.get("to"))
++    if start: q = q.filter(Analysis.created >= start)
++    if end: q = q.filter(Analysis.created < end + timedelta(days=1))
++    return q
++
++def conf(p): return "n/a" if p.confidence is None else f"{p.confidence:.2f}"
++
++@bp.route("/workers")
++@roles(*STAFF)
++def index():
++    q, page = filtered(), max(1, request.args.get("page", 1, type=int))
++    total = q.count()
++    by_status = dict(q.with_entities(PersonResult.status, func.count()).group_by(PersonResult.status).all())
++    items = q.order_by(PersonResult.id.desc()).offset((page - 1) * PER_PAGE).limit(PER_PAGE).all()
++    args = {k: v for k, v in request.args.items() if k != "page"}
++    kpis = [("Worker records", total), ("Compliant", by_status.get("compliant", 0)), ("Non-compliant", by_status.get("non_compliant", 0)),
++            ("Uncertain", by_status.get("uncertain", 0)), ("Missing helmet", q.filter(PersonResult.helmet == "no").count()), ("Missing vest", q.filter(PersonResult.vest == "no").count())]
++    filters = [site_filter(), {"name": "status", "label": "Any status", "options": STATUS}, {"name": "helmet", "label": "Any helmet", "options": PPE},
++               {"name": "vest", "label": "Any vest", "options": PPE}, {"name": "kind", "label": "Images and videos", "options": [("image", "Images"), ("video", "Videos")]},
++               {"name": "from", "label": "From"}, {"name": "to", "label": "To"}]
++    return render_template("workers.html", title="Worker Monitoring", kpis=kpis, filters=filters, items=items, page=page, pages=max(1, -(-total // PER_PAGE)), total=total,
++                           status_counts=[by_status.get(k, 0) for k, _ in STATUS], conf=conf, args=args,
++                           prev=url_for("workers.index", **args, page=page - 1), nxt=url_for("workers.index", **args, page=page + 1))
++
++@bp.route("/workers/<int:i>")
++@roles(*STAFF)
++def detail(i):
++    p = owned(PersonResult, i)
++    siblings = PersonResult.query.filter_by(analysis_id=p.analysis_id).order_by(PersonResult.number).all()
++    return render_template("worker_detail.html", title=f"Worker detection #{p.number}", p=p, a=p.analysis, siblings=siblings, conf=conf(p), when=when)
++
++@bp.route("/workers.csv")
++@roles(*STAFF)
++def export():
++    out = io.StringIO(); w = csv.writer(out)
++    w.writerow(["report_id", "source", "site", "analysis_time_utc", "worker_detection_no", "helmet", "vest", "gloves", "boots", "status", "confidence", "video_time", "box_x", "box_y", "box_w", "box_h"])
++    safe = lambda v: "'" + v if isinstance(v, str) and v[:1] in "=+-@\t\r" else v   # stops spreadsheet formula injection
++    for p in filtered().order_by(PersonResult.id.desc()).limit(5000):
++        w.writerow([safe(v) for v in [p.analysis_id, p.analysis.filename, p.analysis.site.name, when(p.analysis.created), p.number, p.helmet or "not supported", p.vest or "not supported",
++                                       p.gloves or "not supported", p.boots or "not supported", p.status, conf(p), p.frame_time or "", p.x, p.y, p.w, p.h]])
++    return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=worker_records.csv"})
++
++app.register_blueprint(bp)

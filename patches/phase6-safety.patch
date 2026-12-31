@@ -1,0 +1,710 @@
+diff --git a/app.py b/app.py
+index 80054bb..f4893d4 100644
+--- a/app.py
++++ b/app.py
+@@ -166,11 +166,12 @@ def crop(img, box, side=240):
+ @roles("admin", "manager", "safety", "operator")
+ def analyze():
+     site = my_sites().filter_by(id=request.form.get("site_id", type=int)).first_or_404()
+-    upload = request.files["file"]; peak = None; violations = {}; peak_img = peak_stamp = None; frame_stats = []
++    upload = request.files["file"]; peak = None; violations = {}; peak_img = peak_stamp = None; frame_stats = []; extra = {}
++    import zones; zone_cam = zones.valid_camera(site, request.form.get("camera_id", type=int))
+     try:
+         for stamp, img in frames(upload):
+             r = detector.analyze(img)
+-            frame_stats.append((stamp, [p["status"] for p in r["people"]]))
++            frame_stats.append((stamp, [p["status"] for p in r["people"]])); zones.keep_best(extra, zones.scan_frame(site, zone_cam, img, r, stamp))
+             if peak is None or len(r["people"]) > len(peak["people"]): peak, peak_img, peak_stamp = r, img, stamp
+             for item in detector.REQUIRED:
+                 count = sum(p["ppe"].get(item) == "no" for p in r["people"])
+@@ -198,6 +199,7 @@ def analyze():
+     import incidents
+     for item, (num, stamp, image, workers) in violations.items():
+         incidents.handle_violation(a, site, item, num, stamp, image, workers)
++    zones.raise_all(a, site, extra)
+     notify(site, f"{site.name}: analysis of {a.filename} completed.", email=False)
+     db.session.commit()
+     return redirect(url_for("report", i=a.id))
+diff --git a/cameras.py b/cameras.py
+index a1db91a..2fcc2be 100644
+--- a/cameras.py
++++ b/cameras.py
+@@ -103,6 +103,7 @@ def record(cam, img):
+     for item in detector.REQUIRED:
+         bad = [(p["number"], p["confidence"]) for p in people if p["ppe"].get(item) == "no"]
+         if bad: found.append(handle_violation(a, site, item, len(bad), "", r["image"], bad))
++    import zones; best = {}; zones.keep_best(best, zones.scan_frame(site, cam.id, img, r)); zones.raise_all(a, site, best); found += list(best.values())
+     event(cam, "captured", f"Analyzed a snapshot: {len(people)} people, {len(found)} violation type(s).")
+     return a, found
+ 
+diff --git a/hazards.py b/hazards.py
+new file mode 100644
+index 0000000..5ba0d28
+--- /dev/null
++++ b/hazards.py
+@@ -0,0 +1,34 @@
++"""Hazard detector registry. Only detectors with a real, validated model belong here. None are installed in this version.
++
++To add one, write an object with key, label, requirement, available() and detect(img, people), then call register().
++detect() returns [{"key": ..., "label": ..., "severity": "High", "count": n, "workers": [(number, confidence)]}] for real detections only.
++"""
++import os
++
++REGISTRY = []
++def register(detector): REGISTRY.append(detector)
++
++class NotAvailable:
++    """Placeholder that never detects anything. It exists so the feature is shown honestly as unavailable."""
++    def __init__(self, key, label, requirement, env): self.key, self.label, self.requirement, self.env = key, label, requirement, env
++    def available(self): return False
++    def reason(self):
++        extra = f" {self.env} is set, but this version has no validated integration for it." if os.getenv(self.env) else ""
++        return f"Not available. Needs {self.requirement}.{extra}"
++    def detect(self, img, people): return []
++
++PLACEHOLDERS = [NotAvailable("smoking", "Smoking", "a validated smoking or action-recognition model tested on site footage", "SMOKING_MODEL_PATH"),
++                NotAvailable("machinery", "Unsafe proximity to machinery", "a construction-vehicle detector model plus calibrated distance rules", "MACHINERY_MODEL_PATH")]
++
++def status():
++    """Rows for the status panel: (label, state, detail)."""
++    rows = [("Restricted-zone entry", "Active", "Rule-based: the AI person detector finds people and the system checks their position against drawn zones. It cannot tell what a person is doing or whether they are authorised."),
++            ("Helmet and vest", "Needs a model", "Active only when a PPE model is configured and validated. See the PPE model settings.")]
++    rows += [(d.label, "Available" if d.available() else "Unavailable", "Real detector registered." if d.available() else d.reason()) for d in PLACEHOLDERS + REGISTRY]
++    return rows
++
++def run_all(img, people):
++    found = []
++    for d in REGISTRY:
++        if d.available(): found += d.detect(img, people)
++    return found
+diff --git a/incidents.py b/incidents.py
+index cf2320b..68c32a7 100644
+--- a/incidents.py
++++ b/incidents.py
+@@ -52,28 +52,35 @@ def alert(users, incident, short, details, image=None):
+         n = Notification(user_id=u.id, message=clip(Notification, "message", short), email_status=send_alert(u.email, "VISION360 AI - Construction Safety Alert", details, image))
+         db.session.add(n); db.session.flush(); db.session.add(NotificationMeta(notification_id=n.id, incident_id=incident.id))
+ 
++def basis(vtype):
++    """How an incident was detected, so rule-based findings are never presented as an AI judgement."""
++    return ("rule-based zone check on AI person detections" if vtype.startswith("restricted_zone") else "AI hazard model" if vtype.startswith("hazard_") else "AI PPE detection")
++
+ def describe(a, site, incident, info, extra=""):
+     nums = info.workers or "none recorded"
+-    return (f"Site: {site.name}\nViolation: {incident.title} (AI detection, needs human review)\nSeverity: {incident.severity}\nAffected workers: {info.worker_count} (detections {nums})\n"
++    return (f"Site: {site.name}\nViolation: {incident.title} ({basis(info.violation_type)}, needs human review)\nSeverity: {incident.severity}\nAffected workers: {info.worker_count} (detections {nums})\n"
+             f"Source: {a.filename}{' at ' + incident.video_time if incident.video_time else ''}\nDetected: {when(a.created)} UTC\nStatus: {incident.status}\nReview: {link(incident.id)}\n{extra}"
+             "Recommended action: review the evidence and make sure the workers follow the PPE rules. The evidence image is attached to this email.")
+ 
+-def handle_violation(a, site, item, count, stamp, image, workers):
++def open_incident(a, site, vtype, title, level, count, stamp, image, workers, extra=""):
+     """Create an incident and alert the right people, or record a repeat if the same problem is already open."""
+-    vtype = f"missing_{item}"; cutoff = now() - timedelta(minutes=number("INCIDENT_DEDUPE_MINUTES", 60))
++    cutoff = now() - timedelta(minutes=number("INCIDENT_DEDUPE_MINUTES", 60))
+     same = (Incident.query.join(Analysis, Incident.analysis_id == Analysis.id).join(IncidentInfo, IncidentInfo.incident_id == Incident.id)
+             .filter(Analysis.site_id == site.id, IncidentInfo.violation_type == vtype, Incident.status.notin_(DONE), IncidentInfo.last_seen >= cutoff).first())
+     if same:
+         info = db.session.get(IncidentInfo, same.id); info.repeats += 1; info.last_seen = now()
+         event(same.id, "repeat", f"Detected again in {a.filename}{' at ' + stamp if stamp else ''}: {count} worker(s). No new alert sent.")
+         return same
+-    inc = Incident(analysis=a, title=clip(Incident, "title", f"Possible missing {item} ({count})"), severity=severity(item, count), video_time=stamp, evidence=image)
++    inc = Incident(analysis=a, title=clip(Incident, "title", title), severity=level, video_time=stamp, evidence=image)
+     db.session.add(inc); db.session.flush()
+     info = IncidentInfo(incident_id=inc.id, violation_type=vtype, source=a.filename, worker_count=count, workers=", ".join(f"#{n}" + ("" if c is None else f" ({c:.2f})") for n, c in workers))
+-    db.session.add(info); event(inc.id, "created", f"Created automatically from an AI detection in {a.filename}. Severity {inc.severity}.")
+-    alert(recipients(site), inc, f"[{inc.severity}] {site.name}: {inc.title}. {a.filename}", describe(a, site, inc, info), image)
++    db.session.add(info); event(inc.id, "created", f"Created automatically ({basis(vtype)}) from {a.filename}. Severity {inc.severity}.")
++    alert(recipients(site), inc, f"[{inc.severity}] {site.name}: {inc.title}. {a.filename}", describe(a, site, inc, info, extra), image)
+     return inc
+ 
++def handle_violation(a, site, item, count, stamp, image, workers):
++    return open_incident(a, site, f"missing_{item}", f"Possible missing {item} ({count})", severity(item, count), count, stamp, image, workers)
++
+ bp = Blueprint("incidents", __name__)
+ 
+ def staff_for(site):
+diff --git a/reports.py b/reports.py
+index 42d9203..20fdf12 100644
+--- a/reports.py
++++ b/reports.py
+@@ -20,7 +20,7 @@ def filters():
+     a = request.args
+     chosen = a.get("site", type=int)
+     return {"site": chosen if chosen in scope() else None, "start": day(a.get("from")), "end": day(a.get("to")), "camera": a.get("camera", type=int),
+-            "violation": a.get("violation") if a.get("violation") in ITEMS else None, "severity": a.get("severity") if a.get("severity") in LEVELS else None,
++            "violation": a.get("violation") if a.get("violation") in (*ITEMS, "restricted_zone") else None, "severity": a.get("severity") if a.get("severity") in LEVELS else None,
+             "status": a.get("status") if a.get("status") in STATUSES else None, "group": a.get("group") if a.get("group") in ("day", "week", "month") else "day"}
+ 
+ def pct(c, n): return round(100 * c / (c + n)) if c + n else None
+@@ -36,7 +36,8 @@ def gather(f):
+     if f["end"]: q = q.filter(Analysis.created < f["end"] + timedelta(days=1))
+     if f["camera"]: q = q.filter(Analysis.id.in_(db.session.query(AnalysisCamera.analysis_id).filter_by(camera_id=f["camera"])))
+     iq = Incident.query.join(IncidentInfo, IncidentInfo.incident_id == Incident.id, isouter=True)
+-    if f["violation"]: iq = iq.filter(IncidentInfo.violation_type == "missing_" + f["violation"])
++    if f["violation"] == "restricted_zone": iq = iq.filter(IncidentInfo.violation_type.like("restricted_zone%"))
++    elif f["violation"]: iq = iq.filter(IncidentInfo.violation_type == "missing_" + f["violation"])
+     if f["severity"]: iq = iq.filter(Incident.severity == f["severity"])
+     if f["status"]: iq = iq.filter(Incident.status == f["status"])
+     if f["violation"] or f["severity"] or f["status"]: q = q.filter(Analysis.id.in_([r[0] for r in iq.with_entities(Incident.analysis_id)]))
+@@ -47,7 +48,8 @@ def gather(f):
+     d = {"analyses": analyses, "incidents": incidents, "cam_of": cam_of}
+     c, n, u = (sum(getattr(a, k) for a in analyses) for k in ("compliant", "non_compliant", "uncertain"))
+     open_inc = [i for i in incidents if i.status not in DONE]
+-    d["tot"] = dict(uploads=len(analyses), people=sum(a.total for a in analyses), compliant=c, non=n, uncertain=u, compliance=pct(c, n), incidents=len(incidents), unresolved=len(open_inc))
++    d["tot"] = dict(uploads=len(analyses), people=sum(a.total for a in analyses), compliant=c, non=n, uncertain=u, compliance=pct(c, n), incidents=len(incidents), unresolved=len(open_inc),
++                  zones=db.session.query(IncidentInfo.incident_id).filter(IncidentInfo.incident_id.in_([i.id for i in incidents] or [0]), IncidentInfo.violation_type.like("restricted_zone%")).count())
+     d["ppe"] = {k: {"yes": 0, "no": 0, "unknown": 0, "unsupported": 0} for k in ITEMS}
+     for row in people:
+         for k, v in zip(ITEMS, row[1:]): d["ppe"][k]["unsupported" if v is None else v] += 1
+@@ -173,7 +175,7 @@ def summary_pdf():
+     pdf.set_font("Helvetica", "B", 15); pdf.cell(0, 9, "Safety analytics report", new_x="LMARGIN", new_y="NEXT")
+     used = [f"{k}: {v}" for k, v in (("site", next((s.name for s in my_sites() if s.id == f["site"]), None)), ("from", f["start"] and f["start"].date()), ("to", f["end"] and f["end"].date()), ("violation", f["violation"]), ("severity", f["severity"]), ("status", f["status"])) if v]
+     para(pdf, f"Organization: {current_user.org}\nGenerated: {now():%Y-%m-%d %H:%M} UTC by {current_user.email}\nFilters: {', '.join(used) or 'none (all permitted sites)'}\nTrend grouping: {f['group']}")
+-    h2(pdf, "Summary"); table(pdf, ["Uploads", "People detected", "Compliant", "Non-compliant", "Uncertain", "Compliance"], [[t["uploads"], t["people"], t["compliant"], t["non"], t["uncertain"], pct_text(t["compliance"])]], [28, 34, 30, 34, 32, 32])
++    para(pdf, f"Restricted-zone incidents (rule-based, from AI person detections): {t['zones']}", 8); h2(pdf, "Summary"); table(pdf, ["Uploads", "People detected", "Compliant", "Non-compliant", "Uncertain", "Compliance"], [[t["uploads"], t["people"], t["compliant"], t["non"], t["uncertain"], pct_text(t["compliance"])]], [28, 34, 30, 34, 32, 32])
+     h2(pdf, "PPE categories (worker records)"); table(pdf, ["Category", "Worn", "Missing", "Unknown", "Not supported"], [[k.capitalize()] + [d["ppe"][k][v] for v in ("yes", "no", "unknown", "unsupported")] for k in ITEMS], [40, 35, 35, 35, 45])
+     h2(pdf, "Site-wise safety"); table(pdf, ["Site", "Uploads", "People", "Non-comp.", "Compliance", "Incidents", "Unresolved"], [[s["name"], s["uploads"], s["people"], s["non"], pct_text(s["compliance"]), s["incidents"], s["unresolved"]] for s in d["sites"]], [50, 20, 20, 22, 25, 25, 28])
+     h2(pdf, "Camera-wise safety"); table(pdf, ["Camera", "Site", "Uploads", "People", "Non-comp.", "Incidents"], [[c["name"], c["site"], c["uploads"], c["people"], c["non"], c["incidents"]] for c in d["cameras"]], [55, 45, 20, 20, 25, 25])
+diff --git a/static/zones.js b/static/zones.js
+new file mode 100644
+index 0000000..c45ac89
+--- /dev/null
++++ b/static/zones.js
+@@ -0,0 +1,32 @@
++(function () {
++  var c = document.getElementById("zc"), ctx = c.getContext("2d"), field = document.getElementById("polygon"), pts = JSON.parse(field.value || "[]"), img = new Image(), drag = -1, edit = window.ZONE_EDIT;
++  c.width = 960; c.height = 540;
++  function size() { if (img.naturalWidth) { c.width = img.naturalWidth; c.height = img.naturalHeight; } }
++  function draw() {
++    ctx.clearRect(0, 0, c.width, c.height);
++    if (img.complete && img.naturalWidth) ctx.drawImage(img, 0, 0, c.width, c.height);
++    else { ctx.strokeStyle = "#c5cedb"; for (var i = 1; i < 10; i++) { ctx.beginPath(); ctx.moveTo(i * c.width / 10, 0); ctx.lineTo(i * c.width / 10, c.height); ctx.moveTo(0, i * c.height / 10); ctx.lineTo(c.width, i * c.height / 10); ctx.stroke(); } }
++    if (pts.length) {
++      ctx.beginPath(); pts.forEach(function (p, i) { var x = p[0] * c.width, y = p[1] * c.height; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.closePath();
++      ctx.fillStyle = "rgba(214,69,69,0.30)"; ctx.fill(); ctx.strokeStyle = "#d64545"; ctx.lineWidth = Math.max(3, c.width / 300); ctx.stroke();
++      pts.forEach(function (p) { ctx.beginPath(); ctx.arc(p[0] * c.width, p[1] * c.height, Math.max(6, c.width / 150), 0, 7); ctx.fillStyle = "#fff"; ctx.fill(); ctx.stroke(); });
++    }
++    field.value = JSON.stringify(pts);
++  }
++  function pos(e) { var r = c.getBoundingClientRect(); return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))]; }
++  function near(p) { var r = c.getBoundingClientRect(), best = -1; pts.forEach(function (q, i) { if (Math.hypot((q[0] - p[0]) * r.width, (q[1] - p[1]) * r.height) < 12) best = i; }); return best; }
++  if (edit) {
++    c.addEventListener("mousedown", function (e) { var p = pos(e), i = near(p); if (i >= 0) drag = i; else { pts.push(p); draw(); } });
++    c.addEventListener("mousemove", function (e) { if (drag >= 0) { pts[drag] = pos(e); draw(); } });
++    window.addEventListener("mouseup", function () { drag = -1; });
++    document.getElementById("undo").onclick = function () { pts.pop(); draw(); };
++    document.getElementById("clear").onclick = function () { pts = []; draw(); };
++  }
++  function ref() {
++    var s = document.getElementById("site").value, cam = document.getElementById("cam").value, note = document.getElementById("refnote");
++    img = new Image(); img.onload = function () { size(); draw(); note.textContent = "Reference image: the latest real " + (cam ? "camera frame or analysis image" : "analysis image") + " for this site. Detection boxes in it are only a guide."; };
++    img.onerror = function () { c.width = 960; c.height = 540; draw(); note.textContent = "No reference image yet for this site. Upload or capture something first to draw on a real view. Until then you can draw on a blank grid (coordinates are fractions of the frame)."; };
++    img.src = window.REF + "?site=" + s + (cam ? "&camera=" + cam : "") + "&t=" + Date.now();
++  }
++  if (document.getElementById("site")) { document.getElementById("site").onchange = ref; document.getElementById("cam").onchange = ref; ref(); } draw();
++})();
+diff --git a/templates/_icons.html b/templates/_icons.html
+index 78193d4..05cec7f 100644
+--- a/templates/_icons.html
++++ b/templates/_icons.html
+@@ -1 +1 @@
+-{% macro icon(name) %}<svg class="i" viewBox="0 0 24 24" aria-hidden="true">{% if name == 'home' %}<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/>{% elif name == 'pin' %}<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>{% elif name == 'video' %}<path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/>{% elif name == 'upload' %}<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>{% elif name == 'users' %}<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>{% elif name == 'alert' %}<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/>{% elif name == 'file' %}<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>{% elif name == 'bell' %}<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>{% elif name == 'user' %}<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>{% elif name == 'sliders' %}<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>{% elif name == 'logout' %}<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>{% endif %}</svg>{% endmacro %}
++{% macro icon(name) %}<svg class="i" viewBox="0 0 24 24" aria-hidden="true">{% if name == 'home' %}<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/>{% elif name == 'pin' %}<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>{% elif name == 'video' %}<path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/>{% elif name == 'upload' %}<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/>{% elif name == 'users' %}<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>{% elif name == 'alert' %}<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/>{% elif name == 'file' %}<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>{% elif name == 'bell' %}<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>{% elif name == 'user' %}<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>{% elif name == 'sliders' %}<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>{% elif name == 'logout' %}<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>{% elif name == 'shield' %}<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>{% endif %}</svg>{% endmacro %}
+diff --git a/templates/dash_admin.html b/templates/dash_admin.html
+index 41524bb..50152a6 100644
+--- a/templates/dash_admin.html
++++ b/templates/dash_admin.html
+@@ -1,5 +1,5 @@
+ {% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% set title = "Administrator dashboard" %}{% block body %}
+-<div class="grid kpis">{{ kpi("Sites", d.sites) }}{{ kpi("Team members", d.users) }}{{ kpi("Uploads", d.uploads) }}{{ kpi("People detected", d.people, "sum over uploads") }}{{ kpi("PPE compliance", d.compliance, "of classifiable people") }}{{ kpi("Unresolved incidents", d.open, "", d.open > 0) }}</div>
++<div class="grid kpis">{{ kpi("Sites", d.sites) }}{{ kpi("Team members", d.users) }}{{ kpi("Uploads", d.uploads) }}{{ kpi("People detected", d.people, "sum over uploads") }}{{ kpi("PPE compliance", d.compliance, "of classifiable people") }}{{ kpi("Unresolved incidents", d.open, "", d.open > 0) }}{{ kpi("Open zone entries", d.zone_open, "rule-based", d.zone_open > 0) }}</div>
+ <div class="grid two">{{ chart("Worker PPE status", "doughnut", d.status_labels, d.status_data) }}{{ chart("Incidents by severity", "bar", d.sev_labels, d.sev_data) }}</div>
+ <div class="grid two">{{ chart("People detected per day (14 days)", "line", d.days, d.daily) }}<div class="card"><h2>Team by role</h2>{{ table(["Role", "Members"], d.roles) }}<p><a class="btn" href="{{ url_for('ui.users') }}">Manage users</a></p></div></div>
+ <div class="card"><h2>Recent analyses</h2>{{ table(d.report_cols, d.recent) }}</div>{% endblock %}
+diff --git a/templates/dash_manager.html b/templates/dash_manager.html
+index 373a746..350d4ad 100644
+--- a/templates/dash_manager.html
++++ b/templates/dash_manager.html
+@@ -1,5 +1,5 @@
+ {% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% set title = "Manager dashboard" %}{% block body %}
+-<div class="grid kpis">{{ kpi("Sites", d.sites) }}{{ kpi("Uploads", d.uploads) }}{{ kpi("People detected", d.people) }}{{ kpi("PPE compliance", d.compliance) }}{{ kpi("Unresolved incidents", d.open, "", d.open > 0) }}{{ kpi("High or critical open", d.urgent, "", d.urgent > 0) }}</div>
++<div class="grid kpis">{{ kpi("Sites", d.sites) }}{{ kpi("Uploads", d.uploads) }}{{ kpi("People detected", d.people) }}{{ kpi("PPE compliance", d.compliance) }}{{ kpi("Unresolved incidents", d.open, "", d.open > 0) }}{{ kpi("High or critical open", d.urgent, "", d.urgent > 0) }}{{ kpi("Open zone entries", d.zone_open, "rule-based", d.zone_open > 0) }}</div>
+ <div class="grid two">{{ chart("Compliance by site (%)", "bar", d.site_labels, d.site_data) }}{{ chart("Incident status", "bar", d.state_labels, d.state_data) }}</div>
+ <div class="card"><h2>Open incidents</h2>{{ table(d.incident_cols, d.open_rows, "No open incidents.") }}</div><br>
+ <div class="card"><h2>Recent analyses</h2>{{ table(d.report_cols, d.recent) }}</div>{% endblock %}
+diff --git a/templates/dash_safety.html b/templates/dash_safety.html
+index 0ca4bdb..e86fea0 100644
+--- a/templates/dash_safety.html
++++ b/templates/dash_safety.html
+@@ -1,5 +1,5 @@
+ {% extends "base.html" %}{% from "_widgets.html" import kpi, chart, table %}{% set title = "Safety officer dashboard" %}{% block body %}
+-<div class="grid kpis">{{ kpi("Open", d.n_open, "incidents", d.n_open > 0) }}{{ kpi("Under review", d.n_review) }}{{ kpi("Non-compliant workers", d.non, "in all analyses") }}{{ kpi("Missing helmet", d.helmet, "worker records") }}{{ kpi("Missing vest", d.vest, "worker records") }}</div>
++<div class="grid kpis">{{ kpi("Open", d.n_open, "incidents", d.n_open > 0) }}{{ kpi("Under review", d.n_review) }}{{ kpi("Open zone entries", d.zone_open, "rule-based", d.zone_open > 0) }}{{ kpi("Non-compliant workers", d.non, "in all analyses") }}{{ kpi("Missing helmet", d.helmet, "worker records") }}{{ kpi("Missing vest", d.vest, "worker records") }}</div>
+ <div class="grid two">{{ chart("Missing PPE by type", "bar", ["Helmet", "Vest"], [{"data": [d.helmet, d.vest], "backgroundColor": "#f26b21"}]) }}{{ chart("Incident status", "bar", d.state_labels, d.state_data) }}</div>
+ <div class="card"><h2>Incident queue</h2>{{ table(d.incident_cols, d.open_rows, "No open incidents.") }}</div><br>
+ <div class="card"><h2>Workers needing review</h2>{{ table(d.worker_cols, d.workers, "No non-compliant workers recorded.") }}</div>{% endblock %}
+diff --git a/templates/incident_detail.html b/templates/incident_detail.html
+index 804fe73..bbf2b56 100644
+--- a/templates/incident_detail.html
++++ b/templates/incident_detail.html
+@@ -3,7 +3,7 @@
+ <div class="grid kpis"><div class="card kpi"><span>Severity</span><b>{{ inc.severity }}</b></div><div class="card kpi"><span>Status</span><b style="font-size:20px">{{ inc.status }}</b></div>
+ <div class="card kpi"><span>Assigned to</span><b style="font-size:16px">{{ assignee or "Unassigned" }}</b></div><div class="card kpi"><span>Repeat detections</span><b>{{ info.repeats if info else 0 }}</b><small>no new alerts sent</small></div></div>
+ <div class="grid two"><div class="card"><h2>{{ inc.title }}</h2><img src="/evidence/incident/{{ inc.id }}" alt="Evidence" style="max-width:100%;border-radius:8px"><p class="note">Annotated frame from the detection. AI observations need human review.</p></div>
+-<div class="card"><h2>Details</h2>{{ table(["Field", "Value"], [["Site", site.name], ["Violation", info.violation_type.replace("_", " ") if info else "unknown"], ["Source", a.filename], ["Video time", inc.video_time or "image"], ["Detected (UTC)", when(a.created)],
++<div class="card"><h2>Details</h2>{{ table(["Field", "Value"], [["Site", site.name], ["Violation", ("Restricted-zone entry" if info.violation_type.startswith("restricted_zone") else info.violation_type.replace("_", " ")) if info else "unknown"], ["Detection basis", ("Rule-based: the AI detects people, the system checks them against the drawn zone" if info.violation_type.startswith("restricted_zone") else "AI detection (unverified)") if info else "unknown"], ["Source", a.filename], ["Video time", inc.video_time or "image"], ["Detected (UTC)", when(a.created)],
+ ["Affected workers", (info.worker_count|string ~ " (detections " ~ info.workers ~ ")") if info and info.worker_count else "not recorded"]]) }}
+ <p class="note">Detection numbers refer to the boxes in the evidence image. They are not identities.</p>
+ <p><a href="{{ url_for('report', i=a.id) }}">Open the full analysis report</a></p></div></div><br>
+diff --git a/templates/reports_dashboard.html b/templates/reports_dashboard.html
+index 26640d2..b9ccd92 100644
+--- a/templates/reports_dashboard.html
++++ b/templates/reports_dashboard.html
+@@ -2,14 +2,14 @@
+ <form class="inline card" method="get"><select name="site"><option value="">All sites</option>{% for s in sites %}<option value="{{ s.id }}" {{ 'selected' if f.site == s.id }}>{{ s.name }}</option>{% endfor %}</select>
+ <select name="camera"><option value="">All cameras</option>{% for c in cams %}<option value="{{ c.id }}" {{ 'selected' if f.camera == c.id }}>{{ c.name }}</option>{% endfor %}</select>
+ <input type="date" name="from" value="{{ args.get('from', '') }}" title="From"><input type="date" name="to" value="{{ args.get('to', '') }}" title="To">
+-<select name="violation"><option value="">Any violation</option>{% for k in items %}<option value="{{ k }}" {{ 'selected' if f.violation == k }}>Missing {{ k }}</option>{% endfor %}</select>
++<select name="violation"><option value="">Any violation</option>{% for k in items %}<option value="{{ k }}" {{ 'selected' if f.violation == k }}>Missing {{ k }}</option>{% endfor %}<option value="restricted_zone" {{ 'selected' if f.violation == 'restricted_zone' }}>Restricted-zone entry</option></select>
+ <select name="severity"><option value="">Any severity</option>{% for s in levels %}<option {{ 'selected' if f.severity == s }}>{{ s }}</option>{% endfor %}</select>
+ <select name="status"><option value="">Any status</option>{% for s in statuses %}<option {{ 'selected' if f.status == s }}>{{ s }}</option>{% endfor %}</select>
+ <select name="group">{% for g in ["day", "week", "month"] %}<option value="{{ g }}" {{ 'selected' if f.group == g }}>Trend by {{ g }}</option>{% endfor %}</select>
+ <button>Apply</button> <a class="btn" href="{{ url_for('analytics.dashboard') }}">Reset</a> <a class="btn warn" href="{{ pdf_url }}">Download PDF</a></form>
+ <p class="note">Violation, severity and status filters limit the results to uploads that have a matching incident. All counts are <b>detections</b> per upload (for video, the busiest sampled frame), <b>not unique workers</b>. AI observations are unverified and need human review.</p>
+ <div class="grid kpis">{{ kpi("Uploads", t.uploads) }}{{ kpi("People detected", t.people, "detections, not unique") }}{{ kpi("Compliant", t.compliant) }}{{ kpi("Non-compliant", t.non, "", t.non > 0) }}{{ kpi("Uncertain", t.uncertain, "PPE could not be determined") }}
+-{{ kpi("PPE compliance", (t.compliance ~ "%") if t.compliance is not none else "No data", "of classifiable people") }}{{ kpi("Incidents", t.incidents) }}{{ kpi("Unresolved", t.unresolved, "", t.unresolved > 0) }}</div>
++{{ kpi("PPE compliance", (t.compliance ~ "%") if t.compliance is not none else "No data", "of classifiable people") }}{{ kpi("Incidents", t.incidents) }}{{ kpi("Restricted-zone entries", t.zones, "rule-based") }}{{ kpi("Unresolved", t.unresolved, "", t.unresolved > 0) }}</div>
+ <div class="grid two">{{ chart("Worker PPE status", "doughnut", ["Compliant", "Non-compliant", "Uncertain"], charts.status) }}{{ chart("PPE categories: worn and missing", "bar", ["Helmet", "Vest", "Gloves", "Boots"], charts.violations) }}</div>
+ <div class="grid two">{{ chart("Incident severity", "bar", ["Low", "Medium", "High", "Critical"], charts.severity) }}{{ chart("Incident resolution", "doughnut", ["Resolved or closed", "Unresolved"], charts.resolution) }}</div>
+ <div class="grid two">{{ chart("Trend: people, non-compliant, incidents (" ~ f.group ~ ")", "line", trend_labels, charts.trend, has_trend) }}{{ chart("Compliance % trend (" ~ f.group ~ ")", "line", trend_labels, charts.compliance, d.trend|selectattr("compliance", "ne", none)|list|length > 0) }}</div>
+diff --git a/templates/zone_edit.html b/templates/zone_edit.html
+new file mode 100644
+index 0000000..0e692e8
+--- /dev/null
++++ b/templates/zone_edit.html
+@@ -0,0 +1,15 @@
++{% extends "base.html" %}{% block body %}
++<div class="grid two"><div class="card"><h2>Draw the zone</h2>
++<div style="position:relative"><canvas id="zc" style="width:100%;background:#e9edf4;border-radius:8px;cursor:crosshair"></canvas></div>
++<p class="note" id="refnote">Reference image: loading...</p>
++{% if can_edit %}<p class="note">Click to add corner points. Drag a point to move it. The outline closes automatically.</p><p><button type="button" id="undo">Undo last point</button> <button type="button" id="clear">Clear</button></p>{% endif %}</div>
++<div class="card"><h2>{{ "Zone details" if can_edit else "Zone" }}</h2>
++<form method="post" action="{{ url_for('zones.save') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% if z %}<input type="hidden" name="id" value="{{ z.id }}">{% endif %}
++<input type="hidden" name="polygon" id="polygon" value='{{ polygon|tojson }}'>
++<p><input name="name" placeholder="Zone name" maxlength="150" value="{{ z.name if z else '' }}" required {{ 'disabled' if not can_edit }}></p>
++<p><select name="site_id" id="site" {{ 'disabled' if not can_edit }}>{% for s in sites %}<option value="{{ s.id }}" {{ 'selected' if z and z.site_id == s.id }}>{{ s.name }}</option>{% endfor %}</select></p>
++<p><select name="camera_id" id="cam" {{ 'disabled' if not can_edit }}><option value="">Whole site (uploads and every camera)</option>{% for c in cams %}<option value="{{ c.id }}" data-site="{{ c.site_id }}" {{ 'selected' if z and z.camera_id == c.id }}>Camera: {{ c.name }}</option>{% endfor %}</select></p>
++<p><select name="severity" {{ 'disabled' if not can_edit }}>{% for l in levels %}<option {{ 'selected' if (z.severity if z else 'High') == l }}>{{ l }}</option>{% endfor %}</select> <span class="note">Severity of an incident when someone enters</span></p>
++{% if can_edit %}<button class="warn">Save zone</button>{% endif %} <a class="btn" href="{{ url_for('zones.index') }}">Back</a></form>
++<p class="note">Camera zones apply to live snapshots from that camera and to uploads tagged with it. Whole-site zones apply to every upload and camera of the site. Detection uses the point at each person's feet.</p></div></div>
++<script>window.ZONE_EDIT={{ 'true' if can_edit else 'false' }};window.REF="{{ url_for('zones.reference') }}";</script><script src="{{ url_for('static', filename='zones.js') }}"></script>{% endblock %}
+diff --git a/templates/zones.html b/templates/zones.html
+new file mode 100644
+index 0000000..49a6c35
+--- /dev/null
++++ b/templates/zones.html
+@@ -0,0 +1,9 @@
++{% extends "base.html" %}{% block body %}
++<div class="msg"><b>Restricted zones are a rule, not an AI judgement.</b> The AI person detector finds people; the system then checks whether the point at their feet is inside a drawn zone. It cannot tell what the person is doing or whether they are allowed there. Zones apply to a fixed camera view, so redraw a zone if the camera moves.</div>
++{% if can_edit %}<p><a class="btn warn" href="{{ url_for('zones.new') }}">Draw a new zone</a></p>{% endif %}
++<div class="card"><table><tr><th>Zone</th><th>Site</th><th>Applies to</th><th>Severity</th><th>State</th><th>Points</th><th>Updated</th><th></th></tr>
++{% for z in zones %}<tr><td>{{ z.name }}</td><td>{{ z.site.name }}</td><td>{{ z.camera.name if z.camera else "Whole site (uploads and all cameras)" }}</td><td>{{ z.severity }}</td><td><span class="pill {{ 'ok' if z.enabled is not false else 'warn' }}">{{ "Active" if z.enabled is not false else "Disabled" }}</span></td><td>{{ json.loads(z.polygon)|length }}</td><td>{{ z.updated.strftime("%d %b %Y") }} {{ z.updated_by or "" }}</td>
++<td><a href="{{ url_for('zones.view', i=z.id) }}">{{ "Edit" if can_edit else "View" }}</a>{% if can_edit %}<form style="display:inline" method="post" action="{{ url_for('zones.toggle', i=z.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"> <button>{{ "Disable" if z.enabled is not false else "Enable" }}</button></form>{% endif %}</td></tr>
++{% else %}<tr><td colspan="8" class="note">No zones yet.</td></tr>{% endfor %}</table></div><br>
++<div class="card"><h2>Hazard detection status</h2><table><tr><th>Detection</th><th>State</th><th>Details</th></tr>{% for label, state, detail in status %}<tr><td>{{ label }}</td><td><span class="pill {{ 'ok' if state in ('Active', 'Available') else 'warn' }}">{{ state }}</span></td><td>{{ detail }}</td></tr>{% endfor %}</table>
++<p class="note">Smoking and machinery are shown as unavailable because no validated model is installed. The system never reports them from guesses.</p></div>{% endblock %}
+diff --git a/tests/test_ui.py b/tests/test_ui.py
+index fb8ad54..3c5510a 100644
+--- a/tests/test_ui.py
++++ b/tests/test_ui.py
+@@ -6,8 +6,8 @@ import cv2, numpy as np, pytest
+ import app as flask_app, detector, person_detector as pd, ui
+ 
+ PW = "password123"
+-NAV_BY_ROLE = {"admin": 10, "manager": 9, "safety": 9, "operator": 8, "client": 6}
+-PAGES = ["/", "/sites", "/cameras", "/upload", "/workers", "/incidents", "/reports", "/notifications", "/users", "/settings", "/search?q=a"]
++NAV_BY_ROLE = {"admin": 11, "manager": 10, "safety": 10, "operator": 8, "client": 6}
++PAGES = ["/", "/sites", "/cameras", "/upload", "/workers", "/incidents", "/reports", "/notifications", "/users", "/settings", "/zones", "/search?q=a"]
+ ALLOWED = {"admin": PAGES, "manager": [p for p in PAGES if p != "/users"], "safety": [p for p in PAGES if p != "/users"],
+            "operator": ["/", "/sites", "/cameras", "/upload", "/incidents", "/reports", "/notifications", "/settings", "/search?q=a"],
+            "client": ["/", "/sites", "/incidents", "/reports", "/notifications", "/settings", "/search?q=a"]}
+diff --git a/tests/test_zones.py b/tests/test_zones.py
+new file mode 100644
+index 0000000..40d50f6
+--- /dev/null
++++ b/tests/test_zones.py
+@@ -0,0 +1,203 @@
++"""Restricted zones, hazard status and duplicate suppression. Person detections and PPE evidence are stand-ins for the models,
++so these tests check the zone rule, alerts, permissions and evidence, not detection accuracy."""
++import io, json, os, sys, urllib.error
++os.environ["DATABASE_URL"] = "sqlite://"
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import cv2, numpy as np, pytest
++import app as flask_app, cameras, hazards, incidents, ui, zones
++from helpers import Env, ONE, THREE, png
++
++PW = "password123"
++LEFT = [[0.1, 0.6], [0.4, 0.6], [0.4, 0.95], [0.1, 0.95]]        # contains the first person's feet (0.25, 0.75)
++RIGHT = [[0.7, 0.6], [0.95, 0.6], [0.95, 0.95], [0.7, 0.95]]     # contains the third person's feet (0.825, 0.75)
++CONCAVE = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 0.3], [0.0, 1.0]]
++
++@pytest.fixture
++def world(monkeypatch):
++    for key in list(os.environ):
++        if key.startswith(("PERSON_", "PPE_", "BREVO_", "MAIL_", "SMTP_", "SITE_URL", "INCIDENT_", "CAMERA_")): monkeypatch.delenv(key)
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    env, w = Env(monkeypatch), {}; env.missing = ()
++    admin = flask_app.app.test_client(); admin.post("/register", data={"org": "zn", "email": "admin@x.com", "password": PW}); w["admin"] = admin
++    admin.post("/sites", data={"name": "North"}); admin.post("/sites", data={"name": "South"})
++    for name, role, site in (("mgr", "manager", 1), ("mgr_south", "manager", 2), ("safe", "safety", 1), ("op", "operator", 1), ("cl", "client", 1), ("cl_south", "client", 2)):
++        admin.post("/users", data={"email": f"{name}@x.com", "password": PW, "role": role, "site_id": site})
++        c = flask_app.app.test_client(); c.post("/login", data={"email": f"{name}@x.com", "password": PW}); w[name] = c
++    with flask_app.app.app_context():
++        ids = {u.email.split("@")[0]: u.id for u in flask_app.User.query}
++        for name, site, cam in (("Gate", 1, 1), ("Yard", 1, 2), ("Depot", 2, 3)): flask_app.db.session.add(ui.Camera(org="zn", site_id=site, name=name, url="rtsp://h/s"))
++        flask_app.db.session.commit()
++    admin.post("/users/assign", data={"user_id": ids["mgr"], "site_id": 1}); admin.post("/users/assign", data={"user_id": ids["mgr_south"], "site_id": 2})
++    w["ids"] = ids
++    return env, w
++
++def make_zone(client, name="Crane area", site=1, camera="", severity="High", polygon=LEFT):
++    return client.post("/zones/save", data={"name": name, "site_id": site, "camera_id": camera, "severity": severity, "polygon": json.dumps(polygon)}, follow_redirects=False)
++def zone_incidents():
++    with flask_app.app.app_context(): return [(i.id, i.title, i.severity, db_info(i.id)) for i in flask_app.Incident.query.order_by(flask_app.Incident.id)]
++def db_info(i): return flask_app.db.session.get(incidents.IncidentInfo, i)
++def notes(email):
++    with flask_app.app.app_context():
++        u = flask_app.User.query.filter_by(email=email).one(); return [(n.message, n.email_status) for n in flask_app.Notification.query.filter_by(user_id=u.id)]
++
++# ---------- geometry ----------
++@pytest.mark.parametrize("poly, point, expected", [(LEFT, (0.25, 0.75), True), (LEFT, (0.5, 0.75), False), (LEFT, (0.25, 0.3), False), (CONCAVE, (0.5, 0.1), True), (CONCAVE, (0.5, 0.9), False), (CONCAVE, (0.03, 0.9), True), (CONCAVE, (0.1, 0.9), False)])
++def test_point_in_polygon(poly, point, expected): assert zones.inside(poly, *point) is expected
++
++@pytest.mark.parametrize("text, message", [("not json", "could not be read"), (json.dumps([[0, 0], [1, 1]]), "between 3 and 50"), (json.dumps([[0, 0], [1, 0], [2, 1]]), "inside the frame"),
++    (json.dumps([[0, 0], [0.5, 0.5], [1, 1]]), "no area"), (json.dumps([[0.1, 0.1], [0.1001, 0.1], [0.1, 0.1001]]), "too small"), ('[["a", 1], [0, 0], [1, 1]]', "could not be read"),
++    (json.dumps([[0, 0]] * 60), "between 3 and 50"), ('[[NaN, 0], [1, 0], [1, 1]]', "inside the frame"), (None, "could not be read")])
++def test_invalid_polygons_are_rejected(text, message):
++    with pytest.raises(ValueError, match=message): zones.parse_polygon(text)
++def test_valid_polygon_is_accepted(): assert zones.parse_polygon(json.dumps(LEFT)) == LEFT
++
++# ---------- creation, editing, permissions ----------
++def test_admin_and_manager_can_create_edit_and_disable_zones(world):
++    env, w = world
++    assert make_zone(w["admin"]).status_code == 302 and make_zone(w["mgr"], "Pit edge", severity="Critical", polygon=RIGHT).status_code == 302
++    with flask_app.app.app_context():
++        z = flask_app.db.session.get(zones.Zone, 2); assert (z.name, z.severity, z.site_id, z.camera_id, json.loads(z.polygon), z.updated_by, z.enabled) == ("Pit edge", "Critical", 1, None, RIGHT, "mgr@x.com", True)
++    w["mgr"].post("/zones/save", data={"id": 2, "name": "Pit edge (renamed)", "site_id": 1, "camera_id": 1, "severity": "Low", "polygon": json.dumps(LEFT)})
++    with flask_app.app.app_context():
++        z = flask_app.db.session.get(zones.Zone, 2); assert (z.name, z.severity, z.camera_id, json.loads(z.polygon)) == ("Pit edge (renamed)", "Low", 1, LEFT)
++    assert "Pit edge (renamed)" in w["safe"].get("/zones").data.decode() and "Draw a new zone" not in w["safe"].get("/zones").data.decode() and "Draw a new zone" in w["admin"].get("/zones").data.decode()
++    w["admin"].post("/zones/2/toggle")
++    with flask_app.app.app_context(): assert flask_app.db.session.get(zones.Zone, 2).enabled is False
++    assert "Disabled" in w["admin"].get("/zones").data.decode()
++
++@pytest.mark.parametrize("data, message", [({"name": ""}, "Enter a zone name"), ({"severity": "Huge"}, "Choose a severity"), ({"site_id": 999}, "Choose one of your sites"), ({"polygon": "[]"}, "between 3 and 50")])
++def test_invalid_zone_forms_are_refused_with_a_message(world, data, message):
++    env, w = world; form = {"name": "Z", "site_id": 1, "camera_id": "", "severity": "High", "polygon": json.dumps(LEFT), **data}
++    assert message in w["admin"].post("/zones/save", data=form, follow_redirects=True).data.decode()
++    with flask_app.app.app_context(): assert zones.Zone.query.count() == 0
++
++def test_permissions_and_site_isolation(world):
++    env, w = world; make_zone(w["admin"], "North zone", site=1); make_zone(w["admin"], "South zone", site=2)
++    for who in ("safe", "op", "cl", "cl_south"):
++        assert w[who].post("/zones/save", data={"name": "x", "site_id": 1, "severity": "High", "polygon": json.dumps(LEFT)}).status_code == 403 and w[who].post("/zones/1/toggle").status_code == 403, who
++        assert w[who].get("/zones/new").status_code == 403, who
++    for who in ("op", "cl"): assert w[who].get("/zones").status_code == 403 and w[who].get("/zones/1").status_code == 403
++    assert w["safe"].get("/zones/1").status_code == 200
++    assert "South zone" not in w["mgr"].get("/zones").data.decode() and "North zone" in w["mgr"].get("/zones").data.decode()          # manager assigned to North only
++    assert w["mgr"].get("/zones/2").status_code == 404 and w["mgr"].post("/zones/2/toggle").status_code == 404
++    assert w["mgr"].post("/zones/save", data={"name": "x", "site_id": 2, "severity": "High", "polygon": json.dumps(LEFT)}, follow_redirects=True).data.decode().count("Choose one of your sites") == 1
++    assert w["mgr"].post("/zones/save", data={"id": 2, "name": "hijack", "site_id": 1, "severity": "High", "polygon": json.dumps(LEFT)}).status_code == 404
++    other = flask_app.app.test_client(); other.post("/register", data={"org": "o2", "email": "o2@x.com", "password": PW})
++    assert other.get("/zones/1").status_code == 404 and "North zone" not in other.get("/zones").data.decode() and other.post("/zones/1/toggle").status_code == 404
++    assert other.get("/zones/reference?site=1").status_code == 404
++    make_zone(w["admin"], "Foreign camera", site=1, camera="3")                                                                        # camera of another site is ignored, not honoured
++    with flask_app.app.app_context(): assert flask_app.db.session.get(zones.Zone, 3).camera_id is None
++
++def test_zone_names_are_escaped_and_forms_need_csrf(world):
++    env, w = world; make_zone(w["admin"], "<script>alert(1)</script>")
++    html = w["admin"].get("/zones").data.decode() + w["admin"].get("/zones/1").data.decode()
++    assert "<script>alert(1)</script>" not in html and "&lt;script&gt;" in html
++    flask_app.app.config["WTF_CSRF_ENABLED"] = True
++    try: assert w["admin"].post("/zones/save", data={"name": "x"}).status_code == 400 and w["admin"].post("/zones/1/toggle").status_code == 400
++    finally: flask_app.app.config["WTF_CSRF_ENABLED"] = False
++
++def test_reference_image_is_a_real_analysis_image_or_missing(world):
++    env, w = world; assert w["admin"].get("/zones/reference?site=1").status_code == 404
++    env.upload(w["admin"]); r = w["admin"].get("/zones/reference?site=1"); assert r.status_code == 200 and r.mimetype == "image/jpeg" and r.data[:2] == b"\xff\xd8"
++    assert w["mgr_south"].get("/zones/reference?site=1").status_code == 404 and w["admin"].get("/zones/reference?site=2").status_code == 404
++
++# ---------- detection ----------
++def test_person_inside_zone_creates_an_incident_with_evidence_and_details(world):
++    env, w = world; make_zone(w["admin"], "Crane area", severity="High"); env.upload(w["admin"], name="plain.png"); env.upload(w["admin"], site=2, name="south.png")
++    (iid, title, level, info), = [r for r in zone_incidents() if r[3].violation_type.startswith("restricted_zone")]
++    assert title == "Restricted zone entry: Crane area (1)" and level == "High" and info.violation_type == "restricted_zone_1" and info.workers == "#1 (0.91)" and info.worker_count == 1
++    page = w["admin"].get(f"/incidents/{iid}").data.decode()
++    assert "Restricted-zone entry" in page and "Rule-based" in page and "plain.png" in page and "North" in page and "AI detection (unverified)" not in page
++    evidence = w["admin"].get(f"/evidence/incident/{iid}"); assert evidence.mimetype == "image/jpeg"
++    drawn = cv2.imdecode(np.frombuffer(evidence.data, np.uint8), 1); plain = cv2.imdecode(np.frombuffer(w["admin"].get("/evidence/analysis/1").data, np.uint8), 1)
++    assert drawn.shape == plain.shape and np.abs(drawn.astype(int) - plain.astype(int)).sum() > 0 and drawn[int(0.75 * drawn.shape[0]), int(0.12 * drawn.shape[1]), 2] > plain[int(0.75 * plain.shape[0]), int(0.12 * plain.shape[1]), 2]   # red zone overlay
++    with flask_app.app.app_context(): assert flask_app.Incident.query.count() == 1                                                    # South upload: the zone belongs to North
++
++@pytest.mark.parametrize("polygon, people, count", [(LEFT, ONE, 1), (LEFT, THREE, 1), (RIGHT, THREE, 1), (RIGHT, ONE, 0), ([[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]], THREE, 0), ([[0, 0], [1, 0], [1, 1], [0, 1]], THREE, 3)])
++def test_only_people_whose_feet_are_inside_are_counted(world, polygon, people, count):
++    env, w = world; env.people = people; make_zone(w["admin"], polygon=polygon); env.upload(w["admin"])
++    rows = zone_incidents(); assert len(rows) == (1 if count else 0) and (not rows or rows[0][1].endswith(f"({count})"))
++
++def test_disabled_zone_and_unknown_results_create_nothing(world):
++    env, w = world; make_zone(w["admin"]); w["admin"].post("/zones/1/toggle"); env.upload(w["admin"]); assert zone_incidents() == []
++    env.people = []; w["admin"].post("/zones/1/toggle"); env.upload(w["admin"], name="empty.png"); assert zone_incidents() == []       # nobody detected: nothing invented
++
++def test_camera_scoped_and_site_wide_zones(world):
++    env, w = world; make_zone(w["admin"], "Gate only", camera="1"); make_zone(w["admin"], "Everywhere", polygon=LEFT)
++    env.upload(w["admin"], name="untagged.png"); titles = [t for _, t, _, _ in zone_incidents()]; assert titles == ["Restricted zone entry: Everywhere (1)"]
++    env.upload(w["admin"], name="gate.png", camera=1); assert sorted(t for _, t, _, _ in zone_incidents()) == ["Restricted zone entry: Everywhere (1)", "Restricted zone entry: Gate only (1)"]
++    env.upload(w["admin"], name="yard.png", camera=2); assert len(zone_incidents()) == 2                                                  # Yard camera: no new zone, repeats only
++
++def test_ppe_and_zone_incidents_are_separate_and_labelled(world):
++    env, w = world; env.missing = ("helmet",); make_zone(w["admin"]); env.upload(w["admin"])
++    kinds = sorted(r[3].violation_type for r in zone_incidents()); assert kinds == ["missing_helmet", "restricted_zone_1"]
++    page = w["admin"].get("/incidents/1").data.decode(); assert "AI detection (unverified)" in page and "Rule-based" not in page
++
++# ---------- alerts and duplicates ----------
++def test_alerts_go_to_the_right_people_and_say_it_is_rule_based(world, monkeypatch):
++    env, w = world; sent = []; monkeypatch.setenv("BREVO_API_KEY", "k"); monkeypatch.setenv("MAIL_FROM_EMAIL", "a@example.com"); monkeypatch.setenv("SITE_URL", "https://v360.example.com")
++    class R:
++        status = 201
++        def __enter__(self): return self
++        def __exit__(self, *a): return False
++    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: sent.append(req) or R())                                   # mocked HTTP: no real email
++    make_zone(w["admin"], "Crane area", severity="Critical"); env.upload(w["admin"], name="cam.png", camera=1)
++    for who in ("admin", "mgr", "safe", "cl"): assert [m for m, _ in notes(f"{who}@x.com") if "Restricted zone entry" in m and m.startswith("[Critical] North")], who
++    for who in ("mgr_south", "cl_south", "op"): assert not [m for m, _ in notes(f"{who}@x.com") if "Restricted" in m], who
++    mail = next(json.loads(r.data) for r in sent if "cl@x.com" in r.data.decode() and "Restricted" in r.data.decode())
++    for part in ("Site: North", "Restricted zone entry: Crane area (1)", "Severity: Critical", "rule-based zone check on AI person detections", "Restricted zone: Crane area", "cam.png", "https://v360.example.com/incidents/1", "#1 (0.91)"): assert part in mail["textContent"], part
++    assert mail["attachment"][0]["content"][:4] == "/9j/" and "accepted by Brevo (delivery not confirmed)" in [s for m, s in notes("cl@x.com") if "Restricted" in m]
++    assert "Open incident" in w["cl"].get("/notifications").data.decode() and w["cl"].get("/incidents/1").status_code == 200 and w["cl_south"].get("/incidents/1").status_code == 404
++
++def test_repeat_entries_do_not_duplicate_incidents_or_alerts(world):
++    env, w = world; make_zone(w["admin"]); env.upload(w["admin"]); before = len(notes("cl@x.com"))
++    env.upload(w["admin"], name="b.png"); env.upload(w["admin"], name="c.png")
++    rows = zone_incidents(); assert len(rows) == 1 and rows[0][3].repeats == 2
++    alerts = [m for m, _ in notes("cl@x.com") if "Restricted" in m]; assert len(alerts) == 1 and len(notes("cl@x.com")) == before + 2     # only the two "analysis completed" notices
++    with flask_app.app.app_context(): assert sum(e.kind == "repeat" for e in incidents.IncidentEvent.query) == 2
++    make_zone(w["admin"], "Second zone", polygon=LEFT); env.upload(w["admin"], name="d.png"); assert len(zone_incidents()) == 2           # another zone is another incident
++    w["admin"].post("/incidents/1/status", data={"status": "Resolved"}); env.upload(w["admin"], name="e.png"); assert len(zone_incidents()) == 3   # resolved: a new entry is a new incident
++
++# ---------- live cameras ----------
++def test_live_snapshot_and_agent_frames_use_the_same_zone_rule(world, monkeypatch):
++    env, w = world; monkeypatch.setattr(ui, "camera_url_error", lambda u: None); monkeypatch.setattr(cameras, "camera_url_error", lambda u: None, raising=False)
++    monkeypatch.setattr(ui, "grab_frame", lambda url: cv2.imdecode(np.frombuffer(png(), np.uint8), 1)); make_zone(w["admin"], "Gate zone", camera="1")
++    w["admin"].post("/cameras/1/capture"); rows = zone_incidents(); assert len(rows) == 1 and rows[0][1] == "Restricted zone entry: Gate zone (1)"
++    with flask_app.app.app_context(): assert cameras.LiveCapture.query.count() == 1 and ui.AnalysisCamera.query.one().camera_id == 1
++    assert "Restricted zone entry" in w["admin"].get("/cameras/1").data.decode()
++    w["admin"].post("/cameras/2/capture"); assert len(zone_incidents()) == 1                                                            # the Yard camera has no zone
++    w["admin"].post("/cameras/1/capture"); assert len(zone_incidents()) == 1 and zone_incidents()[0][3].repeats == 1                       # repeat suppressed on live frames too
++
++# ---------- dashboard, incidents and reports ----------
++def test_zone_incidents_appear_in_dashboards_lists_and_reports(world):
++    env, w = world; make_zone(w["admin"]); env.upload(w["admin"], name="a.png"); env.upload(w["admin"], site=2, name="s.png"); make_zone(w["admin"], "South zone", site=2); env.upload(w["admin"], site=2, name="s2.png")
++    for who in ("admin", "mgr", "safe"): assert "Open zone entries" in w[who].get("/").data.decode(), who
++    assert "<span>Open zone entries</span><b>1</b>" in w["mgr"].get("/").data.decode().replace("\n", "")
++    assert "Restricted zone entry: Crane area" in w["cl"].get("/incidents").data.decode() and "South zone" not in w["cl"].get("/incidents").data.decode()
++    page = w["admin"].get("/reports").data.decode(); assert "Restricted-zone entries" in page and re_kpi(page) == "2"
++    assert re_kpi(w["admin"].get("/reports?violation=restricted_zone").data.decode()) == "2" and re_kpi(w["admin"].get("/reports?violation=helmet").data.decode()) == "0"
++    assert re_kpi(w["admin"].get("/reports?violation=restricted_zone&site=1").data.decode()) == "1" and "South zone" not in w["cl"].get("/reports").data.decode()
++    pdf = w["admin"].get("/reports.pdf?violation=restricted_zone").data.decode("latin-1"); assert "Restricted-zone incidents" in pdf and "rule-based" in pdf and "Restricted zone entry" in pdf
++    assert "Restricted zone entry: South zone" not in w["cl"].get("/reports.pdf").data.decode("latin-1")
++def re_kpi(html):
++    import re; return re.search(r"Restricted-zone entries</span><b>(\d+)</b>", html).group(1)
++
++# ---------- hazards: honest status and a tested plug-in point ----------
++def test_unavailable_hazards_are_labelled_and_never_detected(world, monkeypatch):
++    env, w = world; page = w["admin"].get("/zones").data.decode()
++    assert "Smoking" in page and "Unavailable" in page and "Unsafe proximity to machinery" in page and "validated smoking or action-recognition model" in page and "Active" in page and "not an AI judgement" in page
++    monkeypatch.setenv("SMOKING_MODEL_PATH", "/tmp/anything.onnx"); assert "no validated integration" in w["admin"].get("/zones").data.decode()
++    assert all(not d.available() and d.detect(None, []) == [] for d in hazards.PLACEHOLDERS) and hazards.run_all(None, []) == []
++    env.upload(w["admin"]); assert zone_incidents() == []
++
++def test_a_registered_real_detector_would_create_incidents_through_the_same_pipeline(world, monkeypatch):  # stand-in detector: tests the plumbing only
++    env, w = world
++    class Standin:
++        key, label, requirement = "standin", "Stand-in hazard", "n/a"
++        def available(self): return True
++        def reason(self): return ""
++        def detect(self, img, people): return [{"key": "standin", "label": "Stand-in hazard", "severity": "Medium", "count": 1, "workers": [(1, 0.8)]}]
++    monkeypatch.setattr(hazards, "REGISTRY", [Standin()]); env.upload(w["admin"]); env.upload(w["admin"], name="again.png")
++    rows = zone_incidents(); assert len(rows) == 1 and rows[0][1] == "Stand-in hazard (1)" and rows[0][3].violation_type == "hazard_standin" and rows[0][3].repeats == 1
++    assert "Stand-in hazard" in w["admin"].get("/zones").data.decode() and "AI hazard model" in incidents.basis("hazard_standin")
+diff --git a/ui.py b/ui.py
+index eb766a4..f5a76ff 100644
+--- a/ui.py
++++ b/ui.py
+@@ -25,6 +25,7 @@ ALL = ("admin", "manager", "safety", "operator", "client")
+ FIELD = ("admin", "manager", "safety", "operator")
+ NAV = [("dashboard", "Dashboard", "home", ALL), ("ui.sites", "Sites", "pin", ALL), ("cameras.index", "Live Camera Monitoring", "video", FIELD),
+        ("ui.upload", "Upload & Analyze", "upload", FIELD), ("workers.index", "Worker Monitoring", "users", ("admin", "manager", "safety")),
++       ("zones.index", "Restricted Zones", "shield", ("admin", "manager", "safety")),
+        ("ui.incidents", "Safety Incidents", "alert", ALL), ("analytics.dashboard", "Reports", "file", ALL), ("ui.notifications", "Notifications", "bell", ALL),
+        ("ui.users", "User Management", "user", ("admin",)), ("ui.settings", "Settings", "sliders", ALL)]
+ DONE = ("Resolved", "Closed")
+@@ -75,6 +76,8 @@ def dashboard():
+              sev_labels=["Low", "Medium", "High", "Critical"], sev_data=[{"data": [sum(i.severity == s for i in inc) for s in ("Low", "Medium", "High", "Critical")], "backgroundColor": "#f26b21"}],
+              state_labels=["Open", "Under Review", "Assigned", "Resolved", "Closed"], state_data=[{"data": [sum(i.status == s for i in inc) for s in ("Open", "Under Review", "Assigned", "Resolved", "Closed")], "backgroundColor": "#13315c"}],
+              open_rows=incident_rows(opened[:15]), incident_rows=incident_rows(inc[:20]), resolved=len(inc) - len(opened))
++    from incidents import IncidentInfo
++    d["zone_open"] = db.session.query(IncidentInfo.incident_id).filter(IncidentInfo.incident_id.in_([i.id for i in opened] or [0]), IncidentInfo.violation_type.like("restricted_zone%")).count()
+     sites = my_sites().filter(Site.id.in_(scope())).all()
+     d["site_labels"] = [s.name for s in sites]
+     d["site_data"] = [{"data": [int(100 * sum(a.compliant for a in items if a.site_id == s.id) / max(1, sum(a.compliant + a.non_compliant for a in items if a.site_id == s.id))) for s in sites], "backgroundColor": "#1f9d55"}]
+@@ -207,3 +210,4 @@ import workers  # noqa: E402,F401  registers the worker pages
+ import incidents  # noqa: E402,F401  registers the incident pages
+ import reports  # noqa: E402,F401  registers the reports dashboard
+ import cameras  # noqa: E402,F401  registers camera monitoring
++import zones  # noqa: E402,F401  registers restricted zones
+diff --git a/zones.py b/zones.py
+new file mode 100644
+index 0000000..bad7041
+--- /dev/null
++++ b/zones.py
+@@ -0,0 +1,139 @@
++"""Restricted zones: polygons drawn on a camera or site view. A person is "in" a zone when the point at their feet lies inside it.
++This is a rule applied to real AI person detections, not an AI judgement, and the app says so wherever it reports one."""
++import json, math
++import cv2, numpy as np
++from flask import Blueprint, Response, abort, flash, redirect, render_template, request, url_for
++from flask_login import current_user
++from sqlalchemy import or_
++from app import app, db, roles, now, clip, my_sites, site_ids, Analysis, Site
++from incidents import LEVELS, open_incident
++import hazards
++from ui import Camera
++
++Col, Int, Str, Fk = db.Column, db.Integer, db.String, db.ForeignKey
++MANAGE, VIEW = ("admin", "manager"), ("admin", "manager", "safety")
++
++class Zone(db.Model):
++    id = Col(Int, primary_key=True); org = Col(Str(100)); site_id = Col(Int, Fk("site.id"), index=True); camera_id = Col(Int, Fk("camera.id"))
++    name = Col(Str(150)); severity = Col(Str(10)); polygon = Col(db.Text); enabled = Col(db.Boolean, default=True)
++    created = Col(db.DateTime, default=now); updated = Col(db.DateTime, default=now); updated_by = Col(Str(200))
++    site = db.relationship(Site); camera = db.relationship(Camera)
++
++def parse_polygon(text):
++    """JSON list of [x, y] points, each between 0 and 1 (fractions of the frame). Raises ValueError when unusable."""
++    try: pts = [[float(x), float(y)] for x, y in json.loads(text)]
++    except (TypeError, ValueError, json.JSONDecodeError): raise ValueError("The zone outline could not be read. Draw it again.")
++    if not 3 <= len(pts) <= 50: raise ValueError("A zone needs between 3 and 50 points.")
++    if any(not (math.isfinite(x) and math.isfinite(y) and 0 <= x <= 1 and 0 <= y <= 1) for x, y in pts): raise ValueError("Zone points must lie inside the frame.")
++    area = abs(sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1] for i in range(len(pts)))) / 2
++    if area < 0.001: raise ValueError("The zone is too small or has no area.")
++    return pts
++
++def inside(pts, x, y):
++    """Even-odd rule, so concave outlines work."""
++    hit = False
++    for i in range(len(pts)):
++        (x1, y1), (x2, y2) = pts[i], pts[(i + 1) % len(pts)]
++        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1: hit = not hit
++    return hit
++
++def valid_camera(site, camera_id):
++    cam = db.session.get(Camera, camera_id) if camera_id else None
++    return cam.id if cam and cam.org == site.org and cam.site_id == site.id else None
++
++def draw(jpeg, pts, shape, hit, name):
++    img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR); h, w = shape[:2]
++    poly = np.array([[int(x * w), int(y * h)] for x, y in pts], np.int32); layer = img.copy()
++    cv2.fillPoly(layer, [poly], (40, 40, 220)); img = cv2.addWeighted(layer, 0.25, img, 0.75, 0); cv2.polylines(img, [poly], True, (40, 40, 220), 3)
++    for p in hit:
++        x, y = int(p["box"][0] + p["box"][2] / 2), int(p["box"][1] + p["box"][3]); cv2.circle(img, (x, y), 9, (0, 0, 255), -1); cv2.circle(img, (x, y), 11, (255, 255, 255), 2)
++    cv2.putText(img, f"Restricted zone: {name}", (8, h - 12), 0, 0.6, (255, 255, 255), 3, cv2.LINE_AA); cv2.putText(img, f"Restricted zone: {name}", (8, h - 12), 0, 0.6, (40, 40, 220), 1, cv2.LINE_AA)
++    return cv2.imencode(".jpg", img)[1].tobytes()
++
++def scan_frame(site, camera_id, img, result, stamp=""):
++    """Candidate findings for one frame: restricted-zone entries and results from any real hazard detectors. Nothing is invented."""
++    found, h, w = [], img.shape[0], img.shape[1]
++    q = Zone.query.filter(Zone.site_id == site.id, Zone.org == site.org, Zone.enabled.isnot(False)).filter(or_(Zone.camera_id.is_(None), Zone.camera_id == camera_id))
++    for z in q:
++        pts = json.loads(z.polygon); hit = [p for p in result["people"] if inside(pts, (p["box"][0] + p["box"][2] / 2) / w, (p["box"][1] + p["box"][3]) / h)]
++        if hit: found.append(dict(vtype=f"restricted_zone_{z.id}", title=f"Restricted zone entry: {z.name} ({len(hit)})", level=z.severity, count=len(hit), stamp=stamp, image=draw(result["image"], pts, img.shape, hit, z.name),
++                                  workers=[(p["number"], p["confidence"]) for p in hit], extra=f"Restricted zone: {z.name} (severity {z.severity}). Rule-based check applied to AI person detections.\n"))
++    for r in hazards.run_all(img, result["people"]):
++        found.append(dict(vtype=f"hazard_{r['key']}", title=f"{r['label']} ({r['count']})", level=r["severity"], count=r["count"], stamp=stamp, image=result["image"], workers=r.get("workers", []), extra=f"Detected by the {r['label']} model.\n"))
++    return found
++
++def raise_all(a, site, best):
++    for c in best.values(): open_incident(a, site, c["vtype"], c["title"], c["level"], c["count"], c["stamp"], c["image"], c["workers"], c["extra"])
++
++def keep_best(best, found):
++    for c in found:
++        if c["count"] > best.get(c["vtype"], {"count": 0})["count"]: best[c["vtype"]] = c
++
++# ---------- pages ----------
++bp = Blueprint("zones", __name__)
++
++def mine(i):
++    z = db.get_or_404(Zone, i)
++    if z.org != current_user.org or z.site_id not in site_ids(): abort(404)
++    return z
++
++@bp.route("/zones")
++@roles(*VIEW)
++def index():
++    zones = Zone.query.filter(Zone.org == current_user.org, Zone.site_id.in_(site_ids())).order_by(Zone.id).all()
++    return render_template("zones.html", title="Restricted Zones", zones=zones, can_edit=current_user.role in MANAGE, status=hazards.status(), json=json)
++
++@bp.route("/zones/new")
++@roles(*MANAGE)
++def new(): return editor(None)
++
++@bp.route("/zones/<int:i>")
++@roles(*VIEW)
++def view(i): return editor(mine(i))
++
++def editor(z):
++    sites = my_sites().all(); cams = Camera.query.filter(Camera.org == current_user.org, Camera.site_id.in_(site_ids())).all()
++    return render_template("zone_edit.html", title=z.name if z else "New restricted zone", z=z, sites=sites, cams=cams, levels=LEVELS, can_edit=current_user.role in MANAGE, polygon=json.loads(z.polygon) if z else [])
++
++@bp.post("/zones/save")
++@roles(*MANAGE)
++def save():
++    f, z = request.form, None
++    if f.get("id", type=int): z = mine(f.get("id", type=int))
++    site = my_sites().filter_by(id=f.get("site_id", type=int)).first()
++    try:
++        if not site: raise ValueError("Choose one of your sites.")
++        if not f.get("name", "").strip(): raise ValueError("Enter a zone name.")
++        if f.get("severity") not in LEVELS: raise ValueError("Choose a severity.")
++        pts = parse_polygon(f.get("polygon"))
++    except ValueError as error:
++        flash(str(error)); return redirect(url_for("zones.view", i=z.id) if z else url_for("zones.new"))
++    z = z or Zone(org=current_user.org); db.session.add(z)
++    z.site_id, z.camera_id, z.name, z.severity = site.id, valid_camera(site, f.get("camera_id", type=int)), clip(Zone, "name", f["name"].strip()), f["severity"]
++    z.polygon, z.updated, z.updated_by = json.dumps([[round(x, 5), round(y, 5)] for x, y in pts]), now(), current_user.email; z.enabled = True if z.enabled is None else z.enabled
++    db.session.commit(); flash("Zone saved. It applies to the next analysis."); return redirect(url_for("zones.view", i=z.id))
++
++@bp.post("/zones/<int:i>/toggle")
++@roles(*MANAGE)
++def toggle(i):
++    z = mine(i); z.enabled = not (z.enabled is not False); z.updated, z.updated_by = now(), current_user.email; db.session.commit(); return redirect(url_for("zones.index"))
++
++@bp.route("/zones/reference")
++@roles(*VIEW)
++def reference():
++    """A real image to draw on: the latest camera frame, else the latest analysis image for the site."""
++    site = my_sites().filter_by(id=request.args.get("site", type=int)).first_or_404()
++    cam = valid_camera(site, request.args.get("camera", type=int))
++    if cam:
++        import cameras
++        h = db.session.get(cameras.CameraHealth, cam)
++        if h and h.frame_at:
++            from sqlalchemy.orm import undefer
++            h = db.session.get(cameras.CameraHealth, cam, options=[undefer(cameras.CameraHealth.frame)])
++            if h.frame: return Response(h.frame, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
++    from sqlalchemy.orm import undefer
++    a = Analysis.query.options(undefer(Analysis.evidence)).filter_by(site_id=site.id).order_by(Analysis.id.desc()).first()
++    if not a or not a.evidence: abort(404)
++    return Response(a.evidence, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
++
++app.register_blueprint(bp)

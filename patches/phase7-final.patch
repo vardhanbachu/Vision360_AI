@@ -1,0 +1,918 @@
+diff --git a/.env.example b/.env.example
+new file mode 100644
+index 0000000..4eda7a9
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,45 @@
++# Copy to .env and fill in. Placeholders only: never commit a real .env file.
++# On a Mac, load it with:  set -a; source .env; set +a
++
++# --- Required in production (Render sets RENDER automatically) ---
++SECRET_KEY=<long random string: python -c "import secrets;print(secrets.token_urlsafe(48))">
++DATABASE_URL=<PostgreSQL connection string from Neon or Supabase, ending in ?sslmode=require. Leave unset locally to use SQLite>
++CAMERA_ENCRYPTION_KEY=<long random string, separate from SECRET_KEY; changing it makes stored camera passwords unreadable>
++
++# --- Links and email (all optional; in-app alerts always work) ---
++SITE_URL=<https://your-service.onrender.com>
++BREVO_API_KEY=<Brevo API key>
++MAIL_FROM_EMAIL=<sender address verified in Brevo>
++MAIL_FROM_NAME=VISION360 AI
++SMTP_HOST=<optional alternative to Brevo; free Render blocks SMTP ports>
++SMTP_PORT=587
++SMTP_USER=<smtp user>
++SMTP_PASSWORD=<smtp password>
++SMTP_FROM=<sender address>
++
++# --- Person detection (YOLOX) ---
++PERSON_MODEL=yolox_s            # yolox_tiny | yolox_s | yolox_m | none
++PERSON_MODEL_PATH=<optional path to a YOLOX COCO .onnx file>
++PERSON_CONF=0.35
++PERSON_NMS=0.55
++PERSON_MIN_SIZE=8
++
++# --- PPE detection (optional, needs a model file you have validated) ---
++PPE_MODEL_PATH=<models/ppe_yolo26s.onnx>
++PPE_MODEL_URL=<optional download address, used only if PPE_MODEL_PATH is unset>
++PPE_CONF=0.5
++PPE_VIOLATION_CONF=0.6
++PPE_MIN_PERSON_HEIGHT=60
++REQUIRED_PPE=helmet,vest
++SMOKING_MODEL_PATH=<not supported in this version>
++MACHINERY_MODEL_PATH=<not supported in this version>
++
++# --- Analysis, incidents and cameras ---
++MAX_FRAMES=30
++INCIDENT_DEDUPE_MINUTES=60
++INCIDENT_ESCALATE_AT=3
++CAMERA_STALE_MINUTES=5
++CAMERA_MIN_INTERVAL=2
++CAMERA_SNAPSHOT_SECONDS=3
++CAMERA_ALERT_AFTER=3
++CRON_TOKEN=<optional random string for /api/cron/camera-check>
+diff --git a/.gitignore b/.gitignore
+index 2e05b29..0690126 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,8 +1,12 @@
+ .venv/
++venv/
+ __pycache__/
+ .pytest_cache/
+ *.py[cod]
+ *.db
+ instance/
+ .env
++.DS_Store
+ *.onnx
++*.avi
++*.part
+diff --git a/.python-version b/.python-version
+index 2419ad5..871f80a 100644
+--- a/.python-version
++++ b/.python-version
+@@ -1 +1 @@
+-3.11.9
++3.12.3
+diff --git a/README.md b/README.md
+index 50a4776..06ce793 100644
+--- a/README.md
++++ b/README.md
+@@ -1,21 +1,35 @@
+-# VISION360 AI (core version)
+-## Run locally
+-Python 3.11: `pip install -r requirements.txt`, then `flask --app app run`. Tests: `pytest`.
+-
+-## Deploy on Render Free
+-1. Upload the contents of this folder to a GitHub repository.
+-2. Create a PostgreSQL database (for example Supabase or Neon) and copy its connection URL.
+-3. In Render choose New > Blueprint, pick the repository and enter DATABASE_URL.
+-4. Open the site and register your organization, add a site, then upload a file.
+-
+-## Optional settings
+-- PPE_MODEL_URL or PPE_MODEL_PATH: YOLOv8 detection model exported to ONNX (640 px) with classes such as Person, Hardhat, NO-Hardhat, Safety Vest, NO-Safety Vest. Use only a model you trust and are licensed to use.
+-- REQUIRED_PPE (default `helmet,vest`), MAX_FRAMES (default 30)
+-- SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM. Render's free web services may block SMTP ports, so email may fail there.
+-
+-## What works and what does not
+-- Without a model: basic person counting only (low accuracy); PPE is reported as uncertain and no violations are raised.
+-- With a model: PPE status and incidents for the classes the model has.
+-- Not implemented: live CCTV, smoking/zone/machinery detection, tracking, background progress, password reset, charts, assistant, platform admin.
+-- Evidence is stored privately in the database. Uploads are deleted after analysis. No facial recognition.
+-- Free hosting has little memory and CPU; use small images and short clips.
++# VISION360 AI
++
++Construction site safety monitoring: count people, check helmets and vests (with a PPE model you configure), detect restricted-zone entries, track incidents, alert managers and clients, and produce analytics and PDF reports.
++
++**Read this first:** this is a student/prototype-grade system. Every AI result is an unverified observation that needs human review. PPE accuracy has **not** been validated on real construction sites.
++
++## What works, and what needs setup
++| Works right after install | Needs configuration or a model | Not available |
++|---|---|---|
++| Registration, roles, sites, dashboards, reports, PDFs, incidents, in-app alerts, worker records, zones | Person detection (download YOLOX), helmet and vest detection (download and validate a PPE model), email (Brevo), cameras (network access or the camera agent), PostgreSQL | Gloves, boots, smoking and machinery detection; unique-worker tracking; video streaming; password reset; platform admin; AI assistant; Excel export |
++
++## Quick start (Mac)
++```bash
++python3.12 -m venv .venv && source .venv/bin/activate
++pip install -r requirements.txt
++python scripts/download_models.py yolox_s
++flask --app app run
++```
++Open http://127.0.0.1:5000, register your organization, add a site and upload an image. Full steps: `docs/INSTALLATION_GUIDE.md`.
++
++## Deploy on Render Free (summary)
++1. Create a free PostgreSQL database on Neon or Supabase and copy its connection string.
++2. Upload this project to a GitHub repository (the `.gitignore` keeps secrets and models out).
++3. On Render choose **New > Blueprint**, select the repository, and paste the connection string as `DATABASE_URL`. Render generates the secret keys, installs the requirements and downloads the small person model.
++4. Open the service URL, register your organization, then add `SITE_URL` (and later the Brevo email settings) in the Environment tab.
++Details, limits of the free plan and the camera agent for continuous monitoring: `docs/RENDER_DEPLOYMENT.md` and `docs/CAMERA_INTEGRATION.md`. The deployment has **not** been tried on Render by the author.
++
++## Documentation (`docs/`)
++`INSTALLATION_GUIDE` · `RENDER_DEPLOYMENT` · `DATABASE_SETUP` · `CAMERA_INTEGRATION` · `AI_MODEL_DOCUMENTATION` · `USER_GUIDE` · `SECURITY_DOCUMENTATION` · `TESTING_GUIDE` · `TROUBLESHOOTING` · `FINAL_PROJECT_REPORT`. Copy `.env.example` to `.env` for settings.
++
++## Tests
++`python -m pytest -q` (see `docs/TESTING_GUIDE.md` for what is real, mocked and skipped).
++
++## Licences
++Application code: your project. YOLOX models: Apache-2.0. The optional PPE model file is **AGPL-3.0** (see `docs/AI_MODEL_DOCUMENTATION.md`). Chart.js: MIT.
+diff --git a/app.py b/app.py
+index f4893d4..22a4b4f 100644
+--- a/app.py
++++ b/app.py
+@@ -1,4 +1,4 @@
+-import io, os, tempfile
++import io, math, os, tempfile, time
+ from datetime import datetime, timezone
+ from functools import wraps
+ import cv2, numpy as np
+@@ -102,12 +102,25 @@ def register():
+             db.session.add(u); db.session.commit(); login_user(u); return redirect("/")
+     return render_template("auth.html", register=True)
+ 
++FAILED_LOGINS, LOGIN_LIMIT, LOGIN_WINDOW = {}, 5, 900      # in memory, per worker: 5 failures per email and address in 15 minutes
++
++@app.after_request
++def security_headers(response):
++    response.headers.setdefault("X-Content-Type-Options", "nosniff"); response.headers.setdefault("X-Frame-Options", "DENY")
++    response.headers.setdefault("Referrer-Policy", "same-origin"); response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
++    if prod: response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
++    return response
++
+ @app.route("/login", methods=["GET", "POST"])
+ def signin():
+     if request.method == "POST":
+-        u = User.query.filter_by(email=request.form["email"].strip().lower()).first()
+-        if u and check_password_hash(u.password, request.form["password"]): login_user(u); return redirect("/")
+-        flash("Email or password is incorrect.")
++        email, key = request.form["email"].strip().lower(), request.form["email"].strip().lower() + "|" + (request.remote_addr or "")
++        recent = [t for t in FAILED_LOGINS.get(key, []) if time.time() - t < LOGIN_WINDOW]
++        if len(recent) >= LOGIN_LIMIT:
++            FAILED_LOGINS[key] = recent; flash("Too many failed attempts. Wait 15 minutes and try again."); return render_template("auth.html", register=False), 429
++        u = User.query.filter_by(email=email).first()
++        if u and check_password_hash(u.password, request.form["password"]): FAILED_LOGINS.pop(key, None); login_user(u); return redirect("/")
++        FAILED_LOGINS[key] = recent + [time.time()]; flash("Email or password is incorrect.")
+     return render_template("auth.html", register=False)
+ 
+ @app.post("/logout")
+@@ -146,13 +159,18 @@ def frames(upload):
+         img = cv2.imdecode(np.frombuffer(upload.read(), np.uint8), cv2.IMREAD_COLOR)
+         if img is not None: yield "", img
+     elif ext == "mp4":
+-        with tempfile.NamedTemporaryFile(suffix=".mp4") as tmp:
+-            upload.save(tmp.name); cap = cv2.VideoCapture(tmp.name); fps = cap.get(cv2.CAP_PROP_FPS) or 25
+-            for n in range(int(os.getenv("MAX_FRAMES", 30))):
+-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * 2 * fps)); ok, img = cap.read()
+-                if not ok: break
+-                yield f"{n*2//60:02d}:{n*2%60:02d}", img
+-            cap.release()
++        with tempfile.TemporaryDirectory() as folder:       # works on every operating system
++            path = os.path.join(folder, "clip.mp4"); upload.save(path); cap = cv2.VideoCapture(path)
++            try:
++                fps, total = cap.get(cv2.CAP_PROP_FPS) or 25, cap.get(cv2.CAP_PROP_FRAME_COUNT); limit = max(1, int(os.getenv("MAX_FRAMES", 30)))
++                duration = total / fps if total and total > 0 else 0
++                planned = min(limit, max(1, math.ceil(duration / 2))) if duration else limit      # frames spread over the WHOLE clip, at least every 2 s up to MAX_FRAMES
++                step = duration / planned if duration else 2
++                for n in range(planned):
++                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(n * step * fps)); ok, img = cap.read()
++                    if not ok: break
++                    yield f"{int(n * step) // 60:02d}:{int(n * step) % 60:02d}", img
++            finally: cap.release()
+ 
+ def crop(img, box, side=240):
+     """JPEG of one worker (with a 10% margin) from the original frame."""
+diff --git a/docs/AI_MODEL_DOCUMENTATION.md b/docs/AI_MODEL_DOCUMENTATION.md
+new file mode 100644
+index 0000000..d14db4f
+--- /dev/null
++++ b/docs/AI_MODEL_DOCUMENTATION.md
+@@ -0,0 +1,50 @@
++# AI models: what works, what does not
++
++## Summary
++| Capability | State | How |
++|---|---|---|
++| Person detection and counting | **Works** (real model) | YOLOX (COCO), Apache-2.0 |
++| Helmet and safety vest | **Works only with a PPE model you configure**; class mapping verified, accuracy **not** validated on your sites | `ppe_yolo26s` candidate below |
++| Gloves | **Not available** | no model with this class |
++| Safety boots/shoes | **Not available** | no model with this class |
++| Smoking | **Not available** | needs a validated action-recognition model; none installed |
++| Unsafe proximity to machinery | **Not available** | needs a construction-vehicle detector plus calibrated distance rules |
++| Restricted-zone entry | **Works, rule-based** | the AI finds people, the system checks their feet against a drawn polygon |
++| Tracking / unique workers | **Not implemented** | counts are detections per frame, not unique people |
++Anything unavailable is shown as unavailable or "Not supported" in the app, and nobody is ever marked compliant for a category without model support.
++
++## Person detection: YOLOX
++`yolox_tiny`, `yolox_s` (default) and `yolox_m` from the Megvii YOLOX releases (Apache-2.0), downloaded and checksum-verified by `scripts/download_models.py`. Select with `PERSON_MODEL` (or `PERSON_MODEL_PATH`). Input is BGR 0-255 letterboxed to the model size; output is decoded with grid and stride, scored by objectness times person-class, then non-maximum suppression (`PERSON_CONF` 0.35, `PERSON_NMS` 0.55). On sample street footage YOLOX-S found all people in four hand-counted frames, with a few false boxes (for example a camera tripod); OpenCV HOG found about 60%. It misses hidden or tiny people and can mistake objects for people. It was not validated on construction-site footage. If the model file is missing or broken the app falls back to HOG and says so.
++
++## PPE: the evaluated candidate (`ppe_yolo26s`)
++- **Source:** PPE Guard by VoxDroid, release v2.0.0, file `ppe-yolo26s.onnx` (38 MB). `python scripts/download_models.py ppe_yolo26s` saves it as `models/ppe_yolo26s.onnx` and verifies SHA-256 `be9cf5411f135710f20ba2eb54deb0266003a7af074b6707ba7b0863eac3fd64`.
++- **Classes (read from the file):** Hardhat, NO-Hardhat, Safety Vest, NO-Safety Vest, Mask, NO-Mask, Person, Safety Cone, machinery, vehicle. They are mapped by exact name to helmet yes/no and vest yes/no. Masks, cones, machinery and vehicles are **ignored**. Unknown or ambiguous labels never raise alerts.
++- **Format and preprocessing (checked):** YOLOv8-style output `(1, 14, 8400)` (4 box values plus 10 classes, no built-in NMS, `end2end: False`), 640x640 input, RGB, scaled 0-1, image stretched to 640. The parser validates this shape and refuses other layouts.
++- **Licence (important):** the model weights and Ultralytics export are **AGPL-3.0**; the PPE Guard code is MIT; the training dataset (Roboflow "Construction Site Safety") is CC BY 4.0 and needs attribution. AGPL has obligations if you distribute the software or offer it as a network service. Check them with your supervisor or a legal adviser before commercial use.
++- **Author-reported accuracy** (on 82 held-out images of that public dataset, not on your sites): precision 0.940, recall 0.765, mAP50 0.822. The author notes bare heads (NO-Hardhat) are hardest, and small, distant, dark or occluded workers reduce accuracy.
++- **Our own check:** one real photograph of seven people (three in white hard hats and hi-vis vests, four without): the full pipeline produced 3 compliant and 4 non-compliant workers, all correct. One image proves wiring, class mapping and preprocessing. It says **nothing about accuracy**.
++- **Not used:** `ppe-yolov8s.pt` from the same release is PyTorch only and would need exporting with Ultralytics.
++
++## How to configure
++```bash
++python scripts/download_models.py ppe_yolo26s
++export PPE_MODEL_PATH=models/ppe_yolo26s.onnx
++export REQUIRED_PPE=helmet,vest          # categories that make a worker non-compliant
++```
++Thresholds: `PPE_CONF` 0.5 for any detection, `PPE_VIOLATION_CONF` 0.6 for a "missing" result (higher on purpose, to reduce false alerts), `PPE_MIN_PERSON_HEIGHT` 60 pixels (smaller people stay "unknown"). A PPE box is given to one person only if it lies in the expected body region (helmet near the head, vest on the torso); conflicting or ambiguous evidence stays "Unknown".
++
++## How to validate it before trusting it (required)
++1. Collect 50 to 100 photos or frames from your own sites that the model has not seen: close and far workers, shadows, night, rain, caps and ordinary hats, high-visibility jackets that are not vests.
++2. Write down for each person whether a helmet and vest are really worn.
++3. Upload them and compare with the Worker Monitoring page (the CSV export helps).
++4. Count the "missing" alerts that were correct (precision), the real violations found (recall) and the workers left Unknown. Decide your own acceptance level, for example at least 80% of "missing" alerts correct, before relying on alerts.
++5. If results are weak, fine-tune on your own images or use a different model. Do not use results for disciplinary decisions without human review.
++
++## Testing a model with the application
++```bash
++python -m pytest tests/test_person_detector.py tests/test_ppe_matching.py     # decoding, letterbox, NMS, labels, fallbacks, real-model test if downloaded
++python scripts/download_models.py yolox_s --sample && python -m pytest -q     # real person model on real footage
++```
++
++## Adding smoking or machinery detection later
++`hazards.py` is the integration point: write a detector object with `available()` and `detect(image, people)` that returns real detections and add it to the registry. Until one exists and is validated these features stay "Unavailable". A test with a clearly labelled stand-in detector proves the plumbing only, not any real detection.
+diff --git a/docs/CAMERA_INTEGRATION.md b/docs/CAMERA_INTEGRATION.md
+index 0e23b55..a938d07 100644
+--- a/docs/CAMERA_INTEGRATION.md
++++ b/docs/CAMERA_INTEGRATION.md
+@@ -1,25 +1,33 @@
+-# Camera integration
+-
+-## What works
+-- Register cameras (admins and assigned managers). Usernames and passwords are encrypted (Fernet, key from `CAMERA_ENCRYPTION_KEY`, otherwise derived from `SECRET_KEY`) and never displayed.
+-- **Direct mode:** the server opens the camera address (RTSP/RTSPS/HTTP/HTTPS) and reads one real frame. Use it only for cameras the server can reach (public address or VPN).
+-- **Agent mode (recommended on Render):** a small script on a computer inside the camera network reads the camera and sends snapshots over HTTPS. The camera password never leaves the site.
+-- Snapshots (refreshing every few seconds) replace live video. Analysis runs on captured frames and creates normal incidents and alerts. Repeats are de-duplicated.
+-
+-## What does not exist
+-- Continuous video streaming. Browsers cannot play RTSP, and a free web service cannot hold camera streams open.
+-- Render Free sleeps when idle and has limited CPU, so it cannot watch cameras by itself.
+-
+-## Agent setup
+-1. Open the camera page, register with mode "Agent on site", then press "Create agent token" and copy the token (shown once).
+-2. On a computer in the camera network (PC, mini PC, Raspberry Pi) install Python and `pip install opencv-python-headless`, then copy `scripts/camera_agent.py`.
+-3. `python camera_agent.py --server https://YOUR-APP.onrender.com --camera-id 1 --token TOKEN --rtsp "rtsp://user:pass@192.168.1.20/stream" --interval 15`
+-4. Keep it running (systemd service, Task Scheduler or `screen`). It retries with back-off and reports an unreadable camera to the server.
+-
+-## Disconnection alerts
+-- Direct tests and agent reports raise one in-app and email alert per 30 minutes ("disconnected" and "connected again").
+-- An agent that stops completely cannot report itself. Set `CRON_TOKEN` and call `POST /api/cron/camera-check` with `Authorization: Bearer <token>` every few minutes from a free external scheduler (for example cron-job.org) so stale cameras are flagged.
+-
+-## Settings
+-`CAMERA_ENCRYPTION_KEY`, `CAMERA_STALE_MINUTES` (5), `CAMERA_MIN_INTERVAL` (2 s between frames), `CAMERA_SNAPSHOT_SECONDS` (3), `CAMERA_ALERT_AFTER` (3 failures), `CRON_TOKEN`.
+-Changing the encryption key makes stored camera credentials unreadable; register those cameras again.
++# Camera integration (CCTV and IP cameras)
++
++## What "live" means here
++Browsers cannot play RTSP, and a free web host cannot watch cameras all day. VISION360 AI therefore works with **real snapshots**, never simulated video:
++- **Direct mode:** the server opens the RTSP/RTSPS/HTTP(S) stream, reads one frame and shows it. The camera page refreshes the snapshot about every 5 seconds while it is open. If no recent real frame exists, no image is shown.
++- **Agent mode (recommended for continuous monitoring):** a small program on a computer that can reach the camera reads frames and sends them to the server over HTTPS. The camera password never leaves that computer.
++
++Uploaded video and image analysis is separate (Upload & Analyze). Camera-tagged uploads are labelled "Uploaded footage", camera snapshots "Live snapshot".
++
++## Registering a camera (administrators and managers)
++**Live Camera Monitoring > Register camera.** Give a name, site, mode and the address, for example `rtsp://192.168.1.20:554/stream1`, **without** the username and password in the address (those are refused). Enter them in their own fields: they are stored **encrypted** (Fernet, key from `CAMERA_ENCRYPTION_KEY`, otherwise derived from `SECRET_KEY`) and never displayed. Addresses on loopback, link-local or multicast ranges are refused so the server cannot be used to probe itself.
++
++## Connection tests
++**Test connection** needs a real video frame to say "Connected". Failures say why: host name not found, port not answering (often a private network), or port answering but no frame (wrong path, wrong credentials, or an unsupported codec; H.264 is the safe choice and H.265/HEVC may not decode). "Connected" means a frame arrived at the time shown, not that the camera is connected now.
++
++**Capture and analyze now** reads a frame and runs person detection, PPE detection (if a PPE model is configured) and zone checks. Violations create incidents with evidence under the usual alert and duplicate rules.
++
++## Continuous monitoring with the camera agent
++1. Register the camera in **Agent** mode (or press **Create agent token** on its page). The token is shown **once**; only its hash is stored.
++2. On a computer that can reach the camera (any always-on PC, mini PC or Raspberry Pi with Python 3 and `opencv-python-headless`):
++```bash
++python scripts/camera_agent.py --server https://<your-service>.onrender.com --camera-id 1 --token <TOKEN> --rtsp "rtsp://user:password@192.168.1.20/stream1" --interval 10
++```
++3. Every interval it reads a frame and posts it. If the camera cannot be read it reports the failure and retries with a growing delay. After `CAMERA_ALERT_AFTER` (default 3) failures in a row, managers and safety officers get an alert, and another when frames resume. Clients are not sent camera-maintenance alerts.
++4. The server accepts at most one frame per `CAMERA_MIN_INTERVAL` seconds (default 2), up to 4 MB, and analysis happens while the agent waits.
++
++**Silent failures:** if the agent computer itself stops, nothing is sent. The camera page then shows "No frames for N min" (after `CAMERA_STALE_MINUTES`, default 5). To get an *alert* for that, set `CRON_TOKEN` and have an external scheduler call `POST /api/cron/camera-check` (header `Authorization: Bearer <CRON_TOKEN>`) every few minutes.
++
++## Requirements for continuous monitoring
++An always-on computer next to the camera running the agent, an internet connection to the deployed app, and an app that is awake (free Render sleeps after inactivity; a scheduler pinging the check endpoint keeps it awake, or use a paid plan). Analysis on the free CPU is slow, so send a frame every 10 seconds or more, not video.
++
++## Tested and not tested
++Tested during development: a real authenticated RTSP stream (a MediaMTX server with an ffmpeg-published H.264 video). Only correct credentials produced frames, special characters in passwords worked, a wrong password, wrong path and closed port failed with clear messages, and a real agent run delivered a frame that was analyzed. **Not tested:** your camera models, H.265 streams, cameras behind VPNs, long-running agent operation. Test with your own cameras before relying on them. The optional automated test `tests/test_rtsp_real.py` reads a stream you provide.
+diff --git a/docs/DATABASE_SETUP.md b/docs/DATABASE_SETUP.md
+new file mode 100644
+index 0000000..18a74e0
+--- /dev/null
++++ b/docs/DATABASE_SETUP.md
+@@ -0,0 +1,35 @@
++# Database setup, upgrades and backups
++
++## Engines
++- **Local:** SQLite file `instance/vision360.db`, created on first start.
++- **Production:** PostgreSQL (Neon, Supabase or any server). Set `DATABASE_URL`. The main flows were tested here on PostgreSQL 16 with long names, evidence images, incidents, zones, cameras and reports.
++
++## How tables are created (important)
++There is **no Alembic migration system**. At startup the app runs `db.create_all()`, which **creates missing tables** and never changes existing ones. Every phase of this project added only new tables, so an existing database upgrades automatically and keeps its data.
++
++If a future version changes an existing table (for example a new column), that needs a manual `ALTER TABLE` or a proper migration tool. **Always back up first.**
++
++## Tables
++Core: `user`, `site`, `analysis`, `incident`, `notification`. Worker records: `person_result`, `frame_result`. Incident tracking: `incident_info`, `incident_event`, `corrective_action`, `notification_meta`, `notification_read`, `site_staff`. Cameras: `camera`, `camera_secret` (encrypted), `camera_health`, `camera_event`, `analysis_camera`, `live_capture`. Zones: `zone`.
++
++## Evidence storage
++Annotated images and worker crops are stored **in the database** (private, behind login), not in object storage such as Supabase Storage. Free database tiers are small (Neon about 0.5 GB, Supabase about 500 MB) and each analysis adds roughly 100 to 500 KB. There is no automatic clean-up in this version: delete old analyses from the database or move to a larger plan when needed.
++
++## Backups
++```bash
++# PostgreSQL
++pg_dump "$DATABASE_URL" -Fc -f vision360-$(date +%F).dump
++pg_restore --clean --no-owner -d "$DATABASE_URL" vision360-2026-01-01.dump
++# SQLite (stop the app first)
++cp instance/vision360.db backups/vision360-$(date +%F).db
++```
++Neon and Supabase also offer their own backups or point-in-time restore on some plans.
++
++## Moving from SQLite to PostgreSQL
++There is no automatic converter. Start fresh on PostgreSQL, or use a tool such as `pgloader`, then test the result.
++
++## Useful checks
++```bash
++psql "$DATABASE_URL" -c '\dt'                                   # list tables
++psql "$DATABASE_URL" -c 'select count(*) from analysis;'
++```
+diff --git a/docs/FINAL_PROJECT_REPORT.md b/docs/FINAL_PROJECT_REPORT.md
+new file mode 100644
+index 0000000..3a624c1
+--- /dev/null
++++ b/docs/FINAL_PROJECT_REPORT.md
+@@ -0,0 +1,56 @@
++# VISION360 AI: final project report
++
++**Intelligent Construction Site Safety Monitoring and Risk Analytics Platform**
++
++## 1. Summary
++A Flask web application that analyzes construction-site photos, recorded videos and camera snapshots, counts people, reports per-worker PPE status when a PPE model is configured, detects entries into drawn restricted zones, creates and tracks incidents, alerts the right people, and produces analytics and PDF reports. It was built in seven phases on top of an existing base (accounts, uploads, YOLOX person detection, worker reports). Final automated test result: **216 passed, 2 skipped, 0 failed (the 2 skips are optional real-model and real-RTSP tests)**.
++
++## 2. Architecture
++Python 3.12, Flask, Flask-SQLAlchemy, Flask-Login, Flask-WTF, gunicorn; SQLite locally and PostgreSQL in production; OpenCV and ONNX Runtime for inference; fpdf2 for PDFs; self-hosted Chart.js; plain HTML, CSS and JavaScript templates with no external requests. Modules: `app.py` (accounts, analysis), `detector.py` and `person_detector.py` (models), `ui.py` (shell and dashboards), `workers.py`, `incidents.py`, `reports.py`, `cameras.py`, `zones.py`, `hazards.py`, `mailer.py`. Everything persistent, including evidence images, is stored in the database; nothing relies on the host's disk.
++
++## 3. Phases delivered
++| Phase | Delivered |
++|---|---|
++| 0 Foundation | Email no longer crashes uploads; PostgreSQL driver and pins; field-length safety; model download script |
++| 1 UI | Fixed sidebar and header, role dashboards, login and registration pages, a working page for every menu item, self-hosted charts |
++| 2 Workers | Worker monitoring, detail pages, filters, CSV export, video timeline |
++| 3 Incidents | Automatic incidents, severity, assignment, corrective actions, history, targeted alerts, Brevo email, duplicate suppression |
++| 4 Reports | Filtered analytics, per-PPE statistics, site and camera tables, trends, PDFs |
++| 5 Cameras | Registration, encrypted credentials, honest connection tests, snapshots, capture and analysis, camera agent, health alerts |
++| 6 Zones and hazards | Drawn restricted zones with rule-based entry detection, hazard status page and plug-in point |
++| 7 Final | Whole-application link and form crawl with fixes, login throttling, security headers, whole-clip video sampling, PPE model evaluation, documentation, packaging |
++
++## 4. Requirements against the original specification
++| Requirement | Status |
++|---|---|
++| Image upload (JPG/PNG) | **Done**, one file per upload (no multi-file upload) |
++| MP4 upload and analysis | **Done**: evenly sampled frames (up to 30) across the whole clip; synchronous, **no progress bar** |
++| Live CCTV | **Partly**: real snapshots and an agent for continuous monitoring; **no video streaming**; not tested on your cameras |
++| Person detection and counting | **Done** (YOLOX); per-frame counts, **no tracking, no unique-worker count** |
++| Helmet and vest | **Works with a configured PPE model**; class mapping verified on a real model and one photograph; **accuracy not validated** |
++| Gloves, boots | **Not available** (no model) |
++| Smoking, machinery proximity | **Not available** (no validated model); plug-in point provided |
++| Restricted zones | **Done**, rule-based |
++| Reports and PDF | **Done**; **no Excel export** (CSV for worker records) |
++| Alerts: in-app, email, severity, evidence | **Done**; email through Brevo (tested with mocked HTTP only) or SMTP; delivery is never claimed |
++| Manager and client dashboards, incident management | **Done** |
++| Analytics: daily, weekly, monthly, site and camera | **Done** |
++| Roles: org admin, manager, safety officer, CCTV operator, client | **Done** |
++| Platform administrator role | **Not implemented** |
++| Password reset | **Not implemented** (password change is) |
++| AI safety assistant | **Not implemented** |
++| Database migrations (Alembic) | **Not implemented**; tables are created automatically, additive only |
++| Supabase Storage for evidence | **Not used**; evidence is stored in the database |
++| Render Free deployment | **Configured, not deployed or tested on Render** |
++
++## 5. Verification performed
++Automated: 216 passed, 2 skipped, 0 failed (the 2 skips are optional real-model and real-RTSP tests) (see `TESTING_GUIDE.md`). Also done by hand during development: the main flows on PostgreSQL 16, a real authenticated RTSP stream, a real agent, real YOLOX inference on sample footage, and the real PPE model on one photograph. The patches for Phases 0 to 6 were applied in order to a clean copy of the original project and tested; the final ZIP was extracted, installed into a fresh virtual environment and tested again.
++
++## 6. Needs real-world testing by you
++PPE accuracy on your site images (required before trusting alerts); your camera models and networks; Render deployment and its limits; Brevo delivery; PDF appearance on your printer; touch-screen zone drawing; behaviour with many users and large databases.
++
++## 7. Main limitations
++See sections 4 and 6, `SECURITY_DOCUMENTATION.md` (no password reset, no user deactivation, no CSP) and `AI_MODEL_DOCUMENTATION.md` (AGPL licence of the PPE model). Detection counts are detections, not unique workers, and every AI result needs human review.
++
++## 8. How to set up
++`INSTALLATION_GUIDE.md` (Mac), `RENDER_DEPLOYMENT.md`, `DATABASE_SETUP.md`, `CAMERA_INTEGRATION.md`. The `patches/` folder holds the seven phase patches and the final-phase patch for reference; the project itself is already complete.
+diff --git a/docs/INSTALLATION_GUIDE.md b/docs/INSTALLATION_GUIDE.md
+new file mode 100644
+index 0000000..77a62fe
+--- /dev/null
++++ b/docs/INSTALLATION_GUIDE.md
+@@ -0,0 +1,54 @@
++# Installation guide (macOS)
++
++Tested on Python 3.12 with Apple Silicon and Intel Macs. Python 3.13 is **not** supported yet (some pinned packages have no wheels).
++
++## 1. Prerequisites
++```bash
++brew install python@3.12 git      # skip what you already have
++python3.12 --version              # must print 3.12.x
++```
++
++## 2. Get the code and create a virtual environment
++```bash
++unzip VISION360_AI_FINAL.zip && cd VISION360_AI
++python3.12 -m venv .venv
++source .venv/bin/activate
++pip install --upgrade pip
++pip install -r requirements.txt
++```
++
++## 3. Download the person-detection model (about 36 MB, checksum verified)
++```bash
++python scripts/download_models.py yolox_s            # better accuracy; use yolox_tiny on slow machines
++python scripts/download_models.py yolox_s --sample   # optional: also a public test video for the real-model test
++```
++Without a model file the app still starts and falls back to OpenCV HOG, which misses many people. The engine used is shown in every report. If the download fails with an SSL error on macOS, run "Install Certificates.command" from your Python folder in Applications.
++
++## 4. Configure
++```bash
++cp .env.example .env     # edit the placeholders; everything is optional for local use
++set -a; source .env; set +a
++```
++Locally leave `DATABASE_URL` unset: the app then creates `instance/vision360.db` (SQLite). Set `SECRET_KEY` and `CAMERA_ENCRYPTION_KEY` to long random strings (`python -c "import secrets;print(secrets.token_urlsafe(48))"`) if you store camera passwords.
++
++## 5. Run
++```bash
++flask --app app run          # http://127.0.0.1:5000
++```
++Open the address, choose **Register**, create your organization (you become its administrator), add a **Site**, then use **Upload & Analyze**.
++
++## 6. Run the tests
++```bash
++python -m pytest -q
++```
++See `TESTING_GUIDE.md` for what is covered and what is skipped.
++
++## 7. Optional PPE (helmet and vest) detection
++PPE results stay "Unknown" until you configure a PPE model. Read `AI_MODEL_DOCUMENTATION.md` first (licence and validation requirements), then:
++```bash
++python scripts/download_models.py ppe_yolo26s
++export PPE_MODEL_PATH=models/ppe_yolo26s.onnx
++```
++
++## Uploading to GitHub
++Create a repository, copy the extracted folder into it and commit. `.gitignore` already excludes `.env`, databases, virtual environments and model files, so no secrets or large files are committed. Check `git status` before the first commit. The `patches/` folder in the ZIP is only for reference and may be deleted.
+diff --git a/docs/RENDER_DEPLOYMENT.md b/docs/RENDER_DEPLOYMENT.md
+new file mode 100644
+index 0000000..8891f06
+--- /dev/null
++++ b/docs/RENDER_DEPLOYMENT.md
+@@ -0,0 +1,27 @@
++# Deploying on Render (free plan) with Neon or Supabase
++
++> This configuration was checked for syntax and tested locally, including on PostgreSQL, but **it has not been deployed on Render by the author**. Expect to adjust details on your first deploy.
++
++## What the free plan means for this app
++- The service **sleeps after about 15 minutes without traffic** and takes tens of seconds to wake. Nothing runs in the background.
++- About 512 MB RAM and a small share of a CPU: use `PERSON_MODEL=yolox_tiny`. Analysis happens during the upload request, so keep videos short.
++- The disk is temporary. This app keeps everything (users, evidence images, reports) in the database, never on disk.
++- Render blocks outbound SMTP on free services. Use Brevo's HTTPS email API.
++- Render's own free PostgreSQL expires after about 30 days. Use **Neon** or **Supabase** instead.
++- It cannot reach cameras on a private network, and it cannot watch cameras continuously. Use the camera agent (`CAMERA_INTEGRATION.md`).
++
++## Step by step
++1. **Database.** Create a free project on Neon or Supabase and copy the PostgreSQL connection string (ending in `?sslmode=require`). Either `postgres://` or `postgresql://` works; the app converts it.
++2. **GitHub.** Push this project to a GitHub repository.
++3. **Render.** New > Blueprint > pick the repository. Render reads `render.yaml`, generates `SECRET_KEY` and `CAMERA_ENCRYPTION_KEY`, and asks for `DATABASE_URL`. Paste the connection string.
++4. **First start.** Tables are created automatically. Open the service URL and register your organization.
++5. **Links in alerts.** Environment tab: add `SITE_URL=https://<your-service>.onrender.com`.
++6. **Email (optional).** Create a Brevo account, verify a sender address, and add `BREVO_API_KEY` and `MAIL_FROM_EMAIL`. Without them alerts are in-app only and the notification list says "not configured". Brevo answering "accepted" means the request was accepted, not that the email was delivered.
++7. **Camera health check (optional).** Add `CRON_TOKEN` and call `POST https://<service>/api/cron/camera-check` with header `Authorization: Bearer <CRON_TOKEN>` every few minutes from a free scheduler such as cron-job.org. This also keeps the service awake.
++8. **PPE model (optional, read the licence first).** Change the build command to `... && python scripts/download_models.py yolox_tiny ppe_yolo26s` and set `PPE_MODEL_PATH=models/ppe_yolo26s.onnx`. Two models per frame is slow on the free CPU.
++
++## Keep your secrets safe
++Never put keys in `render.yaml` or commit `.env`. Set them in the Render dashboard. Back up the database regularly (`DATABASE_SETUP.md`). If you change `CAMERA_ENCRYPTION_KEY`, stored camera passwords can no longer be read and must be entered again. `.python-version` selects Python 3.12.3; if Render rejects it, set the `PYTHON_VERSION` environment variable to another 3.12 release.
++
++## After deploying, check
++`/login` loads, you can register, an image upload produces a report, `/zones` loads, and the Settings page shows the person model as found. If the build fails, see `TROUBLESHOOTING.md`.
+diff --git a/docs/SECURITY_DOCUMENTATION.md b/docs/SECURITY_DOCUMENTATION.md
+new file mode 100644
+index 0000000..9896fa4
+--- /dev/null
++++ b/docs/SECURITY_DOCUMENTATION.md
+@@ -0,0 +1,26 @@
++# Security documentation
++
++## What is implemented
++- **Passwords:** hashed with Werkzeug (salted, slow hash), minimum 8 characters, changeable in Settings. Plain passwords are never stored or shown.
++- **Login throttling:** 5 failed attempts per email and address in 15 minutes, then a 15-minute wait (kept in the memory of each web process, so it resets on restart).
++- **Sessions and CSRF:** Flask-Login sessions; the cookie is `Secure` on Render and `SameSite=Lax`; every form post requires a CSRF token (tests confirm requests without one are refused). Only the token-authenticated agent API and cron endpoint are exempt.
++- **Headers:** `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and HSTS on Render. There is **no Content-Security-Policy** (some pages use inline scripts).
++- **Authorization:** every route checks the user's role on the server; hidden menus are only a convenience. Every record is checked against the user's organization and permitted sites (other organizations and unauthorized sites get 404). Tests crawl every link as every role and probe cross-organization and cross-site access for reports, evidence, workers, incidents, zones, cameras, snapshots, PDFs, CSV and the dashboards.
++- **Camera credentials:** Fernet-encrypted in the database, never displayed, never logged; addresses containing credentials are refused; the server will not connect to loopback, link-local or multicast addresses. **Agent tokens** are random, shown once, stored only as a SHA-256 hash and compared in constant time; each works for one camera only and can be replaced. The cron token is compared in constant time and the endpoint does not exist unless `CRON_TOKEN` is set.
++- **Evidence privacy:** evidence images are in the database and served only to logged-in users with access to that site. They are attached to alert emails sent to authorized recipients.
++- **Uploads:** extension allow-list (JPG, PNG, MP4), 50 MB limit, decoded by OpenCV (invalid files are rejected), agent frames limited to 4 MB and 25 megapixels, images downscaled to 1920 pixels for analysis. Uploaded files are not stored on disk.
++- **Output safety:** templates auto-escape (tests check script tags in names), CSV exports neutralize spreadsheet formulas, error pages show no tracebacks.
++- **Secrets:** all configuration comes from environment variables. `.env`, databases and model files are git-ignored. `.env.example` has placeholders only. The shipped ZIP contains no keys, passwords or camera addresses (test files use clearly fake fixture passwords such as `password123`).
++- **Privacy and ethics:** no face recognition; workers are never identified; results are labelled as unverified AI observations needing human review.
++
++## Known gaps (please read)
++- No password reset by email and no administrator password reset; no way to disable or delete a user; no two-factor authentication.
++- Login throttling is per process and in memory; a restart or a distributed attack bypasses it.
++- No Content-Security-Policy; no audit log of administrative actions beyond the incident and camera histories.
++- Evidence and camera snapshots are kept in the database indefinitely (no retention policy).
++- Alert emails are sent while the request runs and are not retried.
++- Dependency versions are pinned but have not been scanned for vulnerabilities; run `pip-audit` before production.
++- The system has not been penetration tested.
++
++## Before going live
++Set strong random `SECRET_KEY` and `CAMERA_ENCRYPTION_KEY`; use HTTPS (Render provides it); only share the registration URL with your team; review `git log` and `git status` for accidental secrets (`git log -p | grep -i -E "api[-_]key|password|rtsp://"`); back up the database; rotate any key that was ever committed.
+diff --git a/docs/TESTING_GUIDE.md b/docs/TESTING_GUIDE.md
+new file mode 100644
+index 0000000..375153b
+--- /dev/null
++++ b/docs/TESTING_GUIDE.md
+@@ -0,0 +1,26 @@
++# Testing guide
++
++```bash
++source .venv/bin/activate
++python -m pytest -q                        # everything
++python -m pytest -q tests/test_zones.py    # one area
++```
++Result of the final run: 216 passed, 2 skipped, 0 failed (the 2 skips are optional real-model and real-RTSP tests) With the model files downloaded (`scripts/download_models.py yolox_s yolox_tiny ppe_yolo26s --sample`) the same suite gives 217 passed, 1 skipped.
++
++## What the tests cover
++Authentication and registration, roles and permissions, organization and site isolation, field lengths and PostgreSQL-safe values, YOLOX decoding, letterbox, NMS, model selection and fallbacks, PPE label parsing and body-region matching, worker records and CSV export, incident creation, severity, duplicate suppression, assignment, corrective actions and history, targeted alerts, Brevo requests and failure handling, the reports dashboard and PDFs, camera registration, encrypted credentials, connection failures, snapshots, the agent API, restricted zones, hazard status, video sampling over the whole clip, the whole-application link and form crawl for every role, login throttling and headers, configuration files and documentation consistency.
++
++## What is mocked (and therefore proves wiring, not accuracy)
++- **Stand-in detections** (`tests/helpers.py`) replace the PPE model and sometimes the person model so violations can be created deterministically. They test logic, alerts and permissions, never detection quality.
++- **Brevo HTTP calls** are mocked: no email is ever sent by the tests.
++- **Fake ONNX sessions** test decoding and error handling.
++
++## What is real
++Real OpenCV video decoding and seeking, real YOLOX inference (when the model is downloaded), a real HTTP server serving a real video for frame capture, a real agent talking to a real server, PDF generation and SQLite. The main flows were also run by hand on PostgreSQL 16 and against a real RTSP stream during development; those runs are not part of the automatic suite.
++
++## Skipped tests (by design)
++- `test_real_model_on_real_footage` runs only when `models/yolox_s.onnx` and `models/vtest.avi` exist (`python scripts/download_models.py yolox_s yolox_tiny --sample`).
++- `test_rtsp_real.py` runs only when `RTSP_TEST_URL` points to a real stream, for example `RTSP_TEST_URL="rtsp://user:p%40ss@host:8554/live" python -m pytest tests/test_rtsp_real.py`.
++
++## Not covered by any automatic test
++Detection accuracy on real construction sites, your real cameras, Render hosting, real email delivery, touch-screen zone drawing, load and long-running behaviour, and visual PDF layout (checked only structurally). Test these yourself before relying on the system.
+diff --git a/docs/TROUBLESHOOTING.md b/docs/TROUBLESHOOTING.md
+new file mode 100644
+index 0000000..4622a4b
+--- /dev/null
++++ b/docs/TROUBLESHOOTING.md
+@@ -0,0 +1,23 @@
++# Troubleshooting
++
++| Problem | Likely cause and fix |
++|---|---|
++| `pip install` fails on numpy or onnxruntime | You are on Python 3.13 or an old pip. Use Python 3.12 in a fresh `.venv`. |
++| Report says "FALLBACK OpenCV HOG" or few people found | The YOLOX file is missing. Run `python scripts/download_models.py yolox_s`. Settings shows whether it was found. On Render check the build log. |
++| Download script says "checksum mismatch" | Partial or blocked download. The bad file is deleted; retry or check your network. SSL errors on macOS: run "Install Certificates.command" in your Python folder. |
++| Everyone is "Uncertain" and no PPE incidents appear | No PPE model is configured (`PPE_MODEL_PATH`). That is expected; the app never guesses. |
++| "The PPE model must be a YOLOv8 detection export" | The file has a different layout (for example built-in NMS). Use the supported file. |
++| Camera test says "Port 554 did not answer" | The server cannot reach the camera, usually a private network or firewall. Use the camera agent. |
++| "port answered but no video frame" | Wrong stream path, wrong username or password, or an unsupported codec (try H.264). |
++| "stored camera credentials cannot be read" | `CAMERA_ENCRYPTION_KEY` (or `SECRET_KEY`) changed. Enter the camera username and password again. |
++| Camera page shows no image | No recent real frame exists. Run **Test connection** or start the agent. This is deliberate: nothing is simulated. |
++| Alerts show "not configured" | No email provider is set. In-app alerts still work. See `RENDER_DEPLOYMENT.md` for Brevo. |
++| Email says "accepted by Brevo" but nothing arrives | Accepted is not delivered. Check the sender is verified in Brevo, spam folders and Brevo's logs. |
++| Render deploy fails at build | Read the build log. Common causes: missing `DATABASE_URL`, wrong Python version, or a blocked model download. |
++| Render app is slow on first visit | The free plan sleeps after inactivity. |
++| Large video upload fails or times out | The free plan CPU is small. Use a shorter clip, `PERSON_MODEL=yolox_tiny` and a lower `MAX_FRAMES`. The limit is 50 MB. |
++| "Too many failed attempts" | Login throttling. Wait 15 minutes or restart the app. |
++| Zones do not trigger | The zone must be on the same site and, if camera-specific, the same camera; the upload must be tagged with that camera; the polygon applies to the camera view it was drawn on; a person counts as inside when the point at their feet is inside. |
++| An alert link shows an error | You may lack access to that site, or you are an operator (operators cannot open incident details). |
++| Database errors after an update | Back up, then see `DATABASE_SETUP.md`. New tables are created automatically; changed columns are not. |
++| `psycopg2` errors | Use `postgresql://...?sslmode=require` and a reachable database; the app adds the `+psycopg2` driver itself. |
+diff --git a/docs/USER_GUIDE.md b/docs/USER_GUIDE.md
+new file mode 100644
+index 0000000..4dffd45
+--- /dev/null
++++ b/docs/USER_GUIDE.md
+@@ -0,0 +1,28 @@
++# User guide
++
++## Roles
++| Role | Can do |
++|---|---|
++| **Administrator** | Everything in the organization: sites, users and site assignments, cameras, zones, incidents (assign, review, close), reports, worker records |
++| **Manager** | Sites, cameras, zones, assign and manage incidents, reports, worker records, upload and analyze |
++| **Safety officer** | Upload and analyze, worker records, update incidents (status, comments, corrective actions; cannot assign or close), view zones, reports |
++| **Operator** | Upload and analyze, test cameras and capture snapshots, view lists and reports. Cannot open incident details |
++| **Client** | Read-only view of their one assigned site: dashboard, incidents, reports and PDFs, alerts |
++Managers and safety officers with no site assignment see every site. Assign them to sites in **User Management** to limit what they see and which alerts they get. The first person to register an organization is its administrator and adds everyone else.
++
++## Typical workflow
++1. **Register** your organization and **add sites** (Sites page).
++2. **Add team members** (User Management). For a client, choose their site.
++3. **Draw restricted zones** if you need them (Restricted Zones): pick the site, draw the outline on a real image, set the severity.
++4. **Analyze**: Upload & Analyze takes a JPG, PNG or MP4 (up to 50 MB). Pick the site and, optionally, the camera it came from. You get a report with people counts, per-worker PPE results, evidence and a PDF.
++5. **Incidents** are created automatically for clear violations (missing PPE when a PPE model is configured; restricted-zone entry). Open one to see the evidence, assign it to a manager or safety officer, add corrective actions with due dates, comment, and change its status (Open, Under Review, Assigned, Resolved, Closed). Everything is kept in the history.
++6. **Alerts** appear under Notifications (and the bell) for the responsible managers, safety officers, admins and the site's clients. If email is configured they also get an email with the evidence attached.
++7. **Reports** filters by site, camera, dates, violation, severity and status, with charts, site-wise and camera-wise tables, daily, weekly and monthly trends, and a PDF download. **Worker Monitoring** lists every worker detection with a CSV export.
++8. **Cameras**: register, test and snapshot cameras, or connect continuous monitoring with the camera agent (`CAMERA_INTEGRATION.md`).
++
++## How to read the results
++- **People detected** counts detections in one upload (for video, the busiest sampled frame). It is **not** a count of unique workers, and a worker number is not an identity. The app does not identify people.
++- **Compliant / Non-compliant / Uncertain:** Non-compliant means a required item was clearly detected as missing. **Uncertain** means the model could not tell (hidden, far away, no model). **Not supported** means no model covers the item (gloves, boots).
++- **Rule-based** incidents (restricted zones) come from the AI's person detection plus a geometric rule; they cannot tell what a person is doing or whether they are allowed there.
++- Every AI observation needs human review. Do not use it alone for disciplinary decisions.
++- **Videos** are sampled evenly across the whole clip (up to 30 frames, at least every 2 seconds for short clips); anything between samples is not analyzed. The report shows the sampled range.
+diff --git a/render.yaml b/render.yaml
+index e1aeae9..862abb4 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -4,10 +4,18 @@ services:
+     runtime: python
+     plan: free
+     buildCommand: pip install -r requirements.txt && python scripts/download_models.py yolox_tiny
+-    startCommand: gunicorn app:app --workers 1 --timeout 300
++    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 300
+     envVars:
+       - {key: PERSON_MODEL, value: yolox_tiny}
+       - key: SECRET_KEY
+         generateValue: true
++      - key: CAMERA_ENCRYPTION_KEY
++        generateValue: true
+       - key: DATABASE_URL
+         sync: false
++      # Add these in the Render dashboard (Environment tab) when you are ready. See docs/RENDER_DEPLOYMENT.md.
++      #   SITE_URL          https://<your-service>.onrender.com   (links in alerts)
++      #   BREVO_API_KEY     <from Brevo>                            (email alerts)
++      #   MAIL_FROM_EMAIL   <a sender verified in Brevo>
++      #   CRON_TOKEN        <random string>                         (optional: camera health check)
++      #   PPE_MODEL_PATH    models/ppe_yolo26s.onnx                 (optional: also add ppe_yolo26s to the build command)
+diff --git a/scripts/download_models.py b/scripts/download_models.py
+index 6184a74..ac56f7a 100644
+--- a/scripts/download_models.py
++++ b/scripts/download_models.py
+@@ -6,6 +6,7 @@ FILES = {
+     "yolox_tiny": (YOLOX + "yolox_tiny.onnx", "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7"),
+     "yolox_s": (YOLOX + "yolox_s.onnx", "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"),
+     "yolox_m": (YOLOX + "yolox_m.onnx", "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f"),
++    "ppe_yolo26s": ("https://github.com/VoxDroid/ppe-guard/releases/download/v2.0.0/ppe-yolo26s.onnx", "be9cf5411f135710f20ba2eb54deb0266003a7af074b6707ba7b0863eac3fd64"),
+     "vtest": ("https://raw.githubusercontent.com/opencv/opencv/4.10.0/samples/data/vtest.avi",
+               "45cddc9490be69345cbdab64ca583be65987e864ca408038e648db99e10516cf"),
+ }
+diff --git a/templates/camera_detail.html b/templates/camera_detail.html
+index 7c3d6b6..dac702b 100644
+--- a/templates/camera_detail.html
++++ b/templates/camera_detail.html
+@@ -11,6 +11,6 @@
+ {% if can_edit %}<form method="post" action="{{ url_for('cameras.token', i=cam.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>{{ "Replace agent token" if agent else "Create agent token (switches to agent mode)" }}</button></form><br>
+ <form method="post" action="{{ url_for('cameras.toggle', i=cam.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>{{ "Disable monitoring" if not h or h.enabled else "Enable monitoring" }}</button></form><br>{% endif %}
+ <a class="btn" href="{{ url_for('analytics.dashboard', camera=cam.id) }}">Camera report</a></div></div><br>
+-<div class="card"><h2>Incidents from this camera</h2><table><tr><th>Incident</th><th>Severity</th><th>Status</th><th></th></tr>{% for i in incidents %}<tr><td>#{{ i.id }} {{ i.title }}</td><td>{{ i.severity }}</td><td>{{ i.status }}</td><td><a href="{{ url_for('incidents.detail', i=i.id) }}">Review</a></td></tr>{% else %}<tr><td colspan="4" class="note">No incidents.</td></tr>{% endfor %}</table></div><br>
++<div class="card"><h2>Incidents from this camera</h2><table><tr><th>Incident</th><th>Severity</th><th>Status</th><th></th></tr>{% for i in incidents %}<tr><td>#{{ i.id }} {{ i.title }}</td><td>{{ i.severity }}</td><td>{{ i.status }}</td><td>{% if current_user.role != 'operator' %}<a href="{{ url_for('incidents.detail', i=i.id) }}">Review</a>{% endif %}</td></tr>{% else %}<tr><td colspan="4" class="note">No incidents.</td></tr>{% endfor %}</table></div><br>
+ <div class="card"><h2>Analyses</h2><table><tr><th>Source</th><th>Kind</th><th>Time (UTC)</th><th>People</th><th>Non-compliant</th><th></th></tr>{% for a, live in rows %}<tr><td>{{ a.filename }}</td><td>{{ "Live snapshot" if live else "Uploaded footage" }}</td><td>{{ when(a.created) }}</td><td>{{ a.total }}</td><td>{{ a.non_compliant }}</td><td><a href="{{ url_for('report', i=a.id) }}">Report</a></td></tr>{% else %}<tr><td colspan="6" class="note">No analyses yet.</td></tr>{% endfor %}</table></div><br>
+ <div class="card"><h2>Connection history</h2><table><tr><th>Time (UTC)</th><th>Event</th><th>Details</th></tr>{% for e in events %}<tr><td>{{ when(e.created) }}</td><td>{{ e.kind }}</td><td>{{ e.text }}</td></tr>{% else %}<tr><td colspan="3" class="note">Nothing yet.</td></tr>{% endfor %}</table></div>{% endblock %}
+diff --git a/templates/report.html b/templates/report.html
+index dd75b3b..e742531 100644
+--- a/templates/report.html
++++ b/templates/report.html
+@@ -4,7 +4,7 @@
+ <p><a class="btn warn" href="/reports/{{ a.id }}.pdf">Download PDF</a> <a class="btn" href="{{ url_for('analytics.dashboard', site=a.site_id) }}">Site analytics</a></p>
+ <p class="note">For video, counts come from the sampled frame with the most people. They are detections, not unique workers. AI observations are unverified and need human review. Smoking, zone and machinery hazards are not analyzed.</p>
+ {% if a.frames %}<div class="card"><h2>People per analyzed frame</h2><canvas data-chart='{{ {"type": "line", "data": {"labels": a.frames|map(attribute="frame_time")|list, "datasets": [{"label": "People", "data": a.frames|map(attribute="people")|list, "borderColor": "#0b2545", "tension": 0.2}, {"label": "Non-compliant", "data": a.frames|map(attribute="non_compliant")|list, "borderColor": "#d64545", "tension": 0.2}]}}|tojson }}'></canvas>
+-<p class="note">{{ a.frames|length }} sampled frames. The same worker can appear in many frames, so these are not unique workers.</p></div><br>{% endif %}
++<p class="note">{{ a.frames|length }} frames sampled evenly from {{ a.frames[0].frame_time }} to {{ a.frames[-1].frame_time }} of the video; anything between samples is not analyzed. The same worker can appear in many frames, so these are not unique workers.</p></div><br>{% endif %}
+ {% set word = {"yes":"Yes","no":"No","unknown":"Unknown"} %}
+ <div class="card"><h2>Worker-wise results</h2>
+ {% if a.persons %}<p>{% for item in ["helmet","vest","gloves","boots"] %}{% set n = a.persons|selectattr(item,"equalto","no")|list|length %}{% if n %}Missing {{item}}: {{n}}. {% endif %}{% endfor %}
+@@ -16,4 +16,4 @@ Gloves and boots appear only when the loaded PPE model supports them. "Unknown"
+ {% else %}<p>No worker-level records for this analysis{% if a.total %} (it was analyzed before worker records were saved){% endif %}.</p>{% endif %}</div><br>
+ <div class="card"><h2>Annotated evidence</h2><img src="/evidence/analysis/{{a.id}}" alt="Annotated evidence" style="max-width:100%;border-radius:8px"></div><br>
+ <div class="card"><h2>Incidents</h2>{% for i in a.incidents %}<div class="inline"><b>{{ i.title }}</b> <span class="pill {{ i.severity|lower }}">{{ i.severity }}</span> <span class="pill">{{ i.status }}</span> {{ i.video_time or "" }}
+-<a class="btn" href="{{ url_for('incidents.detail', i=i.id) }}">Review incident #{{ i.id }}</a></div>{% else %}<p class="note">No incidents were created from this analysis.</p>{% endfor %}</div>{% endblock %}
++{% if current_user.role != "operator" %}<a class="btn" href="{{ url_for('incidents.detail', i=i.id) }}">Review incident #{{ i.id }}</a>{% endif %}</div>{% else %}<p class="note">No incidents were created from this analysis.</p>{% endfor %}</div>{% endblock %}
+diff --git a/tests/test_final_checks.py b/tests/test_final_checks.py
+new file mode 100644
+index 0000000..29cb1c2
+--- /dev/null
++++ b/tests/test_final_checks.py
+@@ -0,0 +1,67 @@
++"""Final-release checks: video coverage, throttling, headers, configuration files and documentation consistency."""
++import io, os, re, sys
++os.environ["DATABASE_URL"] = "sqlite://"
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, os.path.join(ROOT, "tests")); sys.path.insert(0, ROOT)
++import cv2, numpy as np, pytest
++import app as flask_app, person_detector as pd
++from helpers import ONE
++
++def test_long_videos_are_sampled_across_the_whole_clip(monkeypatch, tmp_path):   # stand-in person detection; real video decoding and seeking
++    monkeypatch.setattr(pd, "detect_people", lambda img: ONE)
++    for key in list(os.environ):
++        if key.startswith(("PERSON_", "PPE_", "BREVO_", "SMTP_")): monkeypatch.delenv(key)
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    c = flask_app.app.test_client(); c.post("/register", data={"org": "vid", "email": "v@x.com", "password": "password123"}); c.post("/sites", data={"name": "S"})
++    path = tmp_path / "long.mp4"; out = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 1, (64, 48))
++    for _ in range(150): out.write(np.zeros((48, 64, 3), np.uint8))           # a 150-second clip
++    out.release()
++    page = c.post("/analyze", data={"site_id": 1, "file": (io.BytesIO(path.read_bytes()), "long.mp4")}, follow_redirects=True).data.decode()
++    with flask_app.app.app_context(): times = [f.frame_time for f in flask_app.FrameResult.query.order_by(flask_app.FrameResult.id)]
++    assert len(times) == 30 and times[0] == "00:00" and times[-1] >= "02:15" and times == sorted(times)      # the old code stopped at 00:58
++    assert "30 frames sampled evenly from 00:00 to" in page and "not analyzed" in page
++
++def test_render_configuration_is_complete_and_has_no_secrets():
++    text = open(os.path.join(ROOT, "render.yaml")).read()
++    for key in ("SECRET_KEY", "DATABASE_URL", "CAMERA_ENCRYPTION_KEY", "SITE_URL", "BREVO_API_KEY", "MAIL_FROM_EMAIL", "PERSON_MODEL"): assert key in text, key
++    assert "gunicorn app:app" in text and "download_models.py" in text and "plan: free" in text
++    assert not re.search(r"(xkeysib|xsmtpsib|-----BEGIN|postgres(ql)?://\w+:\w+@)", text)
++
++def test_env_example_lists_every_setting_with_placeholders_only():
++    example = open(os.path.join(ROOT, ".env.example")).read(); used = set()
++    for name in os.listdir(ROOT):
++        if name.endswith(".py"): used |= set(re.findall(r'(?:getenv|number)\("([A-Z_]+)"', open(os.path.join(ROOT, name)).read()))
++    missing = sorted(k for k in used if k not in example and k not in ("RENDER", "RTSP_TEST_URL"))
++    assert missing == [], missing
++    assert not re.search(r"(xkeysib|xsmtpsib|-----BEGIN|://\w+:[^<\s]+@)", example) and "<" in example
++
++def test_documentation_exists_and_matches_the_code():
++    docs = os.path.join(ROOT, "docs")
++    for name in ("INSTALLATION_GUIDE", "RENDER_DEPLOYMENT", "DATABASE_SETUP", "CAMERA_INTEGRATION", "AI_MODEL_DOCUMENTATION", "USER_GUIDE", "SECURITY_DOCUMENTATION", "TESTING_GUIDE", "TROUBLESHOOTING", "FINAL_PROJECT_REPORT"):
++        assert os.path.getsize(os.path.join(docs, name + ".md")) > 1500, name
++    ai = open(os.path.join(docs, "AI_MODEL_DOCUMENTATION.md")).read()
++    for part in ("AGPL", "CC BY 4.0", "be9cf5411f135710", "Gloves", "Smoking", "Not available"): assert part in ai, part
++    sha = re.search(r'"ppe_yolo26s": \(.*?"([0-9a-f]{64})"', open(os.path.join(ROOT, "scripts", "download_models.py")).read(), re.S).group(1)
++    assert sha.startswith("be9cf5411f135710") and sha in ai
++    assert "@@" not in "".join(open(os.path.join(docs, f)).read() for f in os.listdir(docs)) and "{{" not in open(os.path.join(ROOT, "README.md")).read()
++
++def test_the_repository_ignores_secrets_databases_and_models():
++    ignored = open(os.path.join(ROOT, ".gitignore")).read()
++    for pattern in (".env", ".venv/", "__pycache__/", ".DS_Store", "*.db", "instance/", "*.onnx"): assert pattern in ignored, pattern
++
++def test_login_is_throttled_after_repeated_failures_and_other_accounts_are_unaffected():
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    flask_app.FAILED_LOGINS.clear()
++    c = flask_app.app.test_client(); c.post("/register", data={"org": "thr", "email": "t@x.com", "password": "password123"})
++    other = flask_app.app.test_client(); other.post("/register", data={"org": "thr2", "email": "u@x.com", "password": "password123"})
++    guest = flask_app.app.test_client()
++    for _ in range(5): assert guest.post("/login", data={"email": "t@x.com", "password": "wrong"}).status_code == 200
++    blocked = guest.post("/login", data={"email": "t@x.com", "password": "password123"}); assert blocked.status_code == 429 and b"Too many failed attempts" in blocked.data     # even the right password waits
++    assert flask_app.app.test_client().post("/login", data={"email": "u@x.com", "password": "password123"}).status_code == 302
++    flask_app.FAILED_LOGINS.clear(); assert flask_app.app.test_client().post("/login", data={"email": "t@x.com", "password": "password123"}).status_code == 302
++
++def test_security_headers_are_set():
++    r = flask_app.app.test_client().get("/login")
++    assert r.headers["X-Content-Type-Options"] == "nosniff" and r.headers["X-Frame-Options"] == "DENY" and r.headers["Referrer-Policy"] == "same-origin" and "camera=()" in r.headers["Permissions-Policy"]
+diff --git a/tests/test_integration.py b/tests/test_integration.py
+new file mode 100644
+index 0000000..63f4c72
+--- /dev/null
++++ b/tests/test_integration.py
+@@ -0,0 +1,91 @@
++"""Whole-application checks: every link and form a user can reach, as every role, must lead somewhere that works.
++Detections are stand-ins for the models (see helpers.py), so this tests wiring, permissions and pages, not accuracy."""
++import json, os, re, sys
++os.environ["DATABASE_URL"] = "sqlite://"
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import pytest
++from werkzeug.exceptions import HTTPException
++import app as flask_app, ui
++from helpers import Env, THREE
++
++PW = "password123"
++LEFT = [[0.1, 0.6], [0.4, 0.6], [0.4, 0.95], [0.1, 0.95]]
++SKIP = ("/logout", "/static/", "/cameras/1/snapshot.jpg", "/cameras/2/snapshot.jpg", "/zones/reference")     # snapshots and reference images are honestly absent until a real frame exists
++
++@pytest.fixture(scope="module")
++def world():
++    mp = pytest.MonkeyPatch()                      # undone after the module so other tests see the real detectors again
++    for key in list(os.environ):
++        if key.startswith(("PERSON_", "PPE_", "BREVO_", "MAIL_", "SMTP_", "SITE_URL", "INCIDENT_", "CAMERA_")): mp.delenv(key)
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    env, w = Env(mp), {}; env.people = THREE; env.missing = ("helmet",)
++    admin = flask_app.app.test_client(); admin.post("/register", data={"org": "int", "email": "admin@x.com", "password": PW}); w["admin"] = admin
++    admin.post("/sites", data={"name": "North"}); admin.post("/sites", data={"name": "South"})
++    for name, role in (("manager", "manager"), ("safety", "safety"), ("operator", "operator"), ("client", "client")):
++        admin.post("/users", data={"email": f"{name}@x.com", "password": PW, "role": role, "site_id": 1})
++        c = flask_app.app.test_client(); c.post("/login", data={"email": f"{name}@x.com", "password": PW}); w[name] = c
++    with flask_app.app.app_context():
++        flask_app.db.session.add(ui.Camera(org="int", site_id=1, name="Gate", url="rtsp://h/s")); flask_app.db.session.commit()
++    admin.post("/zones/save", data={"name": "Crane", "site_id": 1, "camera_id": "", "severity": "High", "polygon": json.dumps(LEFT)})
++    env.upload(admin, 1, "photo.png", camera=1); env.upload(admin, 2, "south.png")
++    admin.post("/incidents/1/assign", data={"user_id": 2}); admin.post("/incidents/1/actions", data={"text": "Toolbox talk"}); admin.post("/incidents/1/comment", data={"text": "checked"})
++    yield w
++    mp.undo()
++
++def crawl(client, start="/"):
++    seen, queue, bad = set(), [start], []
++    while queue and len(seen) < 300:
++        url = queue.pop(0)
++        if url in seen: continue
++        seen.add(url); r = client.get(url)
++        if r.status_code != 200: bad.append((url, r.status_code)); continue
++        if "html" not in r.mimetype: continue
++        for ref in re.findall(r'(?:href|src)="(/[^"#]*)"', r.data.decode()):
++            ref = ref.replace("&amp;", "&")
++            if not ref.startswith(SKIP) and ref not in seen: queue.append(ref)
++    return seen, bad
++
++def form_posts(client, urls):
++    """Every <form method=post> action on the pages must match a route that accepts POST."""
++    adapter, missing = flask_app.app.url_map.bind("localhost"), []
++    for url in urls:
++        r = client.get(url)
++        if "html" not in r.mimetype: continue
++        html = r.data.decode()
++        for action in set(re.findall(r'<form[^>]*method="post"[^>]*action="([^"]+)"', html)) | set(re.findall(r'<form[^>]*action="([^"]+)"[^>]*method="post"', html)):
++            try: adapter.match(action.split("?")[0], method="POST")
++            except HTTPException as error: missing.append((url, action, error.code))
++    return missing
++
++@pytest.mark.parametrize("role", ["admin", "manager", "safety", "operator", "client"])
++def test_every_visible_link_works_and_every_form_has_a_route(world, role):
++    seen, bad = crawl(world[role]); assert bad == [], f"{role}: broken or forbidden links {bad}"
++    assert len(seen) > (12 if role in ("admin", "manager", "safety") else 6), f"{role} reached only {len(seen)} pages"
++    assert form_posts(world[role], sorted(seen)) == []
++
++def test_the_crawl_really_covers_the_main_features(world):
++    seen, _ = crawl(world["admin"]); text = " ".join(sorted(seen))
++    for part in ("/sites", "/cameras/1", "/workers", "/workers/1", "/workers.csv", "/zones/1", "/incidents/1", "/reports/1", "/reports/1.pdf", "/reports.pdf", "/evidence/incident/1", "/evidence/person/1", "/notifications", "/users", "/settings"): assert part in text, part
++
++def test_role_menus_never_link_to_pages_the_role_cannot_open(world):
++    for role in ("manager", "safety", "operator", "client"):
++        nav = world[role].get("/").data.decode().split("<nav>")[1].split("</nav>")[0]
++        for href in re.findall(r'href="(/[^"]*)"', nav): assert world[role].get(href).status_code == 200, (role, href)
++
++def test_unauthenticated_users_are_sent_to_login_and_api_needs_tokens(world):
++    anon = flask_app.app.test_client()
++    for url in ("/", "/sites", "/reports", "/reports.pdf", "/workers.csv", "/incidents/1", "/zones", "/cameras", "/evidence/incident/1", "/evidence/person/1", "/notifications"):
++        r = anon.get(url); assert r.status_code == 302 and "/login" in r.location, url
++    assert anon.post("/api/cameras/1/frame", data=b"x").status_code == 401 and anon.post("/api/cameras/1/offline").status_code == 401
++    assert anon.post("/api/cron/camera-check").status_code == 404                                                       # no CRON_TOKEN configured: the endpoint does not exist
++
++def test_cross_organization_access_is_refused_everywhere(world):
++    other = flask_app.app.test_client(); other.post("/register", data={"org": "intruder", "email": "i@x.com", "password": PW})
++    for url in ("/reports/1", "/reports/1.pdf", "/incidents/1", "/evidence/incident/1", "/evidence/analysis/1", "/evidence/person/1", "/workers/1", "/zones/1", "/cameras/1", "/cameras/1/snapshot.jpg"): assert other.get(url).status_code == 404, url
++    for page in ("/", "/sites", "/workers", "/incidents", "/reports", "/zones", "/cameras", "/notifications", "/workers.csv", "/search?q=north"): assert b"North" not in other.get(page).data and b"photo.png" not in other.get(page).data, page
++    assert b"North" not in other.get("/reports.pdf").data
++
++def test_error_pages_do_not_leak(world):
++    r = world["admin"].get("/does-not-exist"); assert r.status_code == 404 and b"Traceback" not in r.data and b"flask" not in r.data.lower()
++    assert world["admin"].get("/incidents/99999").status_code == 404 and world["admin"].get("/zones/99999").status_code == 404
+diff --git a/tests/test_worker_report.py b/tests/test_worker_report.py
+index 941aa06..a4b945b 100644
+--- a/tests/test_worker_report.py
++++ b/tests/test_worker_report.py
+@@ -59,8 +59,9 @@ def test_video_rows_carry_the_timestamp_of_the_busiest_frame(client, monkeypatch
+     out.release()
+     page = upload(client, path.read_bytes(), "v.mp4").data.decode()
+     with flask_app.app.app_context():
+-        assert {r.frame_time for r in flask_app.PersonResult.query} == {"00:04"} and flask_app.PersonResult.query.count() == 2
+-    assert "<th>Time</th>" in page and "00:04" in page
++        busiest = flask_app.FrameResult.query.order_by(flask_app.FrameResult.id).all()[2].frame_time    # the label is the sampled position in the clip, as OpenCV reports it
++        assert {r.frame_time for r in flask_app.PersonResult.query} == {busiest} and flask_app.PersonResult.query.count() == 2
++    assert "<th>Time</th>" in page and busiest in page
+ 
+ def test_pdf_lists_workers(client, monkeypatch):
+     upload(client)
+diff --git a/ui.py b/ui.py
+index f5a76ff..77435b5 100644
+--- a/ui.py
++++ b/ui.py
+@@ -61,7 +61,7 @@ def incident_rows(items):
+     rows = []
+     for i in items:
+         info = db.session.get(IncidentInfo, i.id); who = db.session.get(User, info.assignee_id) if info and info.assignee_id else None
+-        rows.append([f"#{i.id} {i.title}", i.analysis.site.name, pill(i.severity), pill(i.status), who.email if who else "Unassigned", when(i.analysis.created), i.analysis.filename, ("Review", url_for("incidents.detail", i=i.id))])
++        rows.append([f"#{i.id} {i.title}", i.analysis.site.name, pill(i.severity), pill(i.status), who.email if who else "Unassigned", when(i.analysis.created), i.analysis.filename, ("Review", url_for("incidents.detail", i=i.id)) if current_user.role != "operator" else ""])   # operators may list incidents but not open them
+     return rows
+ 
+ def dashboard():
+@@ -185,7 +185,7 @@ def search():
+         like = f"%{q}%"
+         rows += [["Site", (s.name, url_for("analytics.dashboard", site=s.id))] for s in my_sites().filter(Site.name.ilike(like)).limit(10)]
+         rows += [["Report", (a.filename, url_for("report", i=a.id))] for a in analyses().filter(Analysis.filename.ilike(like)).limit(10)]
+-        rows += [["Incident", (i.title, url_for("incidents.detail", i=i.id))] for i in incidents_q().filter(Incident.title.ilike(like)).limit(10)]
++        if current_user.role != "operator": rows += [["Incident", (i.title, url_for("incidents.detail", i=i.id))] for i in incidents_q().filter(Incident.title.ilike(like)).limit(10)]
+     return page("Search", ["Type", "Result"], rows, empty="No results." if q else "Type something in the search box.")
+ 
+ def camera_url_error(url):

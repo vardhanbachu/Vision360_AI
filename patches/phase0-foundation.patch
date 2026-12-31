@@ -1,0 +1,260 @@
+diff --git a/app.py b/app.py
+index 6307b83..2f9721d 100644
+--- a/app.py
++++ b/app.py
+@@ -1,6 +1,5 @@
+-import io, os, smtplib, tempfile
++import io, os, tempfile
+ from datetime import datetime, timezone
+-from email.message import EmailMessage
+ from functools import wraps
+ import cv2, numpy as np
+ from flask import Flask, abort, flash, redirect, render_template, request, send_file, url_for
+@@ -10,9 +9,15 @@ from flask_wtf import CSRFProtect
+ from fpdf import FPDF
+ from werkzeug.security import check_password_hash, generate_password_hash
+ import detector
++from mailer import send_mail
+ 
+ app = Flask(__name__)
+-url = os.getenv("DATABASE_URL", "sqlite:///vision360.db").replace("postgres://", "postgresql://", 1)
++def db_url(raw):
++    """Name the installed PostgreSQL driver explicitly (newer SQLAlchemy defaults to a different one)."""
++    for prefix in ("postgres://", "postgresql://"):
++        if raw.startswith(prefix): return "postgresql+psycopg2://" + raw[len(prefix):]
++    return raw
++url = db_url(os.getenv("DATABASE_URL", "sqlite:///vision360.db"))
+ prod = bool(os.getenv("RENDER"))
+ app.config.update(SQLALCHEMY_DATABASE_URI=url, SECRET_KEY=os.environ["SECRET_KEY"] if prod else "dev-only",
+                   MAX_CONTENT_LENGTH=50 * 1024 * 1024, SESSION_COOKIE_SECURE=prod, SESSION_COOKIE_SAMESITE="Lax")
+@@ -30,7 +35,7 @@ class Site(db.Model):
+ class Analysis(db.Model):
+     id = Col(Int, primary_key=True); site_id = Col(Fk("site.id")); filename = Col(Str(200)); created = Col(db.DateTime, default=now)
+     total = Col(Int); compliant = Col(Int); non_compliant = Col(Int); uncertain = Col(Int); engine = Col(Str(100))
+-    evidence = Col(db.LargeBinary); site = db.relationship(Site)
++    evidence = db.deferred(Col(db.LargeBinary)); site = db.relationship(Site)
+ class PersonResult(db.Model):  # one row per detected worker (new table; existing data is untouched)
+     id = Col(Int, primary_key=True); analysis_id = Col(Fk("analysis.id"), index=True); number = Col(Int)
+     confidence = Col(db.Float); status = Col(Str(20)); frame_time = Col(Str(20))
+@@ -40,7 +45,7 @@ class PersonResult(db.Model):  # one row per detected worker (new table; existin
+ class Incident(db.Model):
+     id = Col(Int, primary_key=True); analysis_id = Col(Fk("analysis.id")); title = Col(Str(150)); severity = Col(Str(20))
+     status = Col(Str(20), default="Open"); video_time = Col(Str(20)); history = Col(db.Text, default="")
+-    evidence = Col(db.LargeBinary); analysis = db.relationship(Analysis, backref="incidents")
++    evidence = db.deferred(Col(db.LargeBinary)); analysis = db.relationship(Analysis, backref="incidents")
+ class Notification(db.Model):
+     id = Col(Int, primary_key=True); user_id = Col(Fk("user.id")); message = Col(Str(300)); email_status = Col(Str(60)); created = Col(db.DateTime, default=now)
+ 
+@@ -67,28 +72,21 @@ def owned(model, i):
+     if a.site_id not in site_ids(): abort(404)
+     return obj
+ 
+-def send_mail(to, text, image):
+-    if not os.getenv("SMTP_HOST"): return "not configured"
+-    m = EmailMessage(); m["Subject"] = "VISION360 AI - Construction Safety Alert"; m["From"] = os.environ["SMTP_FROM"]; m["To"] = to
+-    m.set_content(text + "\n\nAI detection. Please review the evidence before taking action.")
+-    if image: m.add_attachment(image, maintype="image", subtype="jpeg", filename="evidence.jpg")
+-    try:
+-        with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.getenv("SMTP_PORT", 587)), timeout=15) as s:
+-            s.starttls(); s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"]); s.send_message(m)
+-        return "accepted by mail server"
+-    except Exception:
+-        app.logger.exception("email failed"); return "failed"
++def clip(model, field, text):
++    """Fit text to its column; PostgreSQL rejects longer values."""
++    return text[:getattr(model, field).type.length]
+ 
+ def notify(site, text, image=None, email=True):
+     for u in User.query.filter(User.org == site.org, User.role.in_(["admin", "manager", "safety", "client"])):
+         if u.role == "client" and u.site_id != site.id: continue
+-        db.session.add(Notification(user_id=u.id, message=text, email_status=send_mail(u.email, text, image) if email else "in-app only"))
++        db.session.add(Notification(user_id=u.id, message=clip(Notification, "message", text), email_status=send_mail(u.email, text, image) if email else "in-app only"))
+ 
+ @app.route("/register", methods=["GET", "POST"])
+ def register():
+     if request.method == "POST":
+         f = request.form; org, email = f["org"].strip(), f["email"].strip().lower()
+         if len(f["password"]) < 8 or not org: flash("Enter an organization and a password of 8+ characters.")
++        elif len(org) > 100 or len(email) > 200: flash("Organization names are limited to 100 characters and emails to 200.")
+         elif User.query.filter((User.email == email) | (User.org == org)).first(): flash("That email or organization already exists.")
+         else:
+             u = User(org=org, email=email, role="admin", password=generate_password_hash(f["password"]))
+@@ -121,14 +119,17 @@ def dashboard():
+ @app.post("/sites")
+ @roles("admin", "manager")
+ def add_site():
+-    db.session.add(Site(org=current_user.org, name=request.form["name"][:150])); db.session.commit(); return redirect("/")
++    name = clip(Site, "name", request.form["name"].strip())
++    if name: db.session.add(Site(org=current_user.org, name=name)); db.session.commit()
++    else: flash("Enter a site name.")
++    return redirect("/")
+ 
+ @app.post("/users")
+ @roles("admin")
+ def add_user():
+     f = request.form; email, role = f["email"].strip().lower(), f["role"]
+     site = my_sites().filter_by(id=f.get("site_id", type=int)).first()
+-    if role not in ROLES or len(f["password"]) < 8 or User.query.filter_by(email=email).first() or (role == "client" and not site):
++    if role not in ROLES or len(email) > 200 or len(f["password"]) < 8 or User.query.filter_by(email=email).first() or (role == "client" and not site):
+         flash("Check the email, password (8+ characters) and the client's site.")
+     else:
+         db.session.add(User(org=current_user.org, email=email, role=role, site_id=site.id if site else None, password=generate_password_hash(f["password"])))
+@@ -175,8 +176,8 @@ def analyze():
+     if peak is None:
+         flash("Analysis failed. Use a valid JPG, PNG or MP4 and check the model settings."); return redirect("/")
+     count = lambda s: sum(p["status"] == s for p in peak["people"])
+-    a = Analysis(site=site, filename=upload.filename[:200], total=len(peak["people"]), compliant=count("compliant"),
+-                 non_compliant=count("non_compliant"), uncertain=count("uncertain"), engine=peak["engine"], evidence=peak["image"])
++    a = Analysis(site=site, filename=clip(Analysis, "filename", upload.filename), total=len(peak["people"]), compliant=count("compliant"),
++                 non_compliant=count("non_compliant"), uncertain=count("uncertain"), engine=clip(Analysis, "engine", peak["engine"]), evidence=peak["image"])
+     db.session.add(a)
+     for p in peak["people"]:
+         db.session.add(PersonResult(analysis=a, number=p["number"], confidence=p["confidence"], status=p["status"], frame_time=peak_stamp,
+@@ -184,7 +185,7 @@ def analyze():
+                                     **{k: p["ppe"].get(k) for k in ("helmet", "vest", "gloves", "boots")}))
+     for item, (num, stamp, image) in violations.items():
+         title = f"Possible missing {item} ({num})"; severity = "High" if item == "helmet" else "Medium"
+-        db.session.add(Incident(analysis=a, title=title, severity=severity, video_time=stamp, evidence=image))
++        db.session.add(Incident(analysis=a, title=clip(Incident, "title", title), severity=severity, video_time=stamp, evidence=image))
+         notify(site, f"{site.name}: {title}. Severity {severity}. {now():%Y-%m-%d %H:%M} UTC. {stamp}", image)
+     notify(site, f"{site.name}: analysis of {a.filename} completed.", email=False)
+     db.session.commit()
+diff --git a/mailer.py b/mailer.py
+new file mode 100644
+index 0000000..cd9dc3d
+--- /dev/null
++++ b/mailer.py
+@@ -0,0 +1,27 @@
++"""Alert email. Never raises: a mail problem must not stop an analysis."""
++import logging, os, smtplib
++from email.message import EmailMessage
++
++log = logging.getLogger(__name__)
++
++def send_mail(to, text, image=None):
++    if not os.getenv("SMTP_HOST"):
++        return "not configured"
++    missing = [k for k in ("SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM") if not os.getenv(k)]
++    if missing:
++        log.warning("Email not sent, missing settings: %s", ", ".join(missing))
++        return "not configured: settings missing"
++    try:
++        m = EmailMessage()
++        m["Subject"], m["From"], m["To"] = "VISION360 AI - Construction Safety Alert", os.environ["SMTP_FROM"], to
++        m.set_content(text + "\n\nAI detection. Please review the evidence before taking action.")
++        if image:
++            m.add_attachment(image, maintype="image", subtype="jpeg", filename="evidence.jpg")
++        with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.getenv("SMTP_PORT") or 587), timeout=15) as s:
++            s.starttls()
++            s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
++            s.send_message(m)
++        return "accepted by mail server"
++    except Exception:
++        log.exception("Email failed")
++        return "failed"
+diff --git a/models/.gitignore b/models/.gitignore
+new file mode 100644
+index 0000000..d6b7ef3
+--- /dev/null
++++ b/models/.gitignore
+@@ -0,0 +1,2 @@
++*
++!.gitignore
+diff --git a/render.yaml b/render.yaml
+index 6aa91cf..e1aeae9 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -3,9 +3,10 @@ services:
+     name: vision360-ai
+     runtime: python
+     plan: free
+-    buildCommand: pip install -r requirements.txt
++    buildCommand: pip install -r requirements.txt && python scripts/download_models.py yolox_tiny
+     startCommand: gunicorn app:app --workers 1 --timeout 300
+     envVars:
++      - {key: PERSON_MODEL, value: yolox_tiny}
+       - key: SECRET_KEY
+         generateValue: true
+       - key: DATABASE_URL
+diff --git a/requirements.txt b/requirements.txt
+index 1aa628e..0d1806a 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,5 +1,6 @@
+ Flask==3.0.3
+ Flask-SQLAlchemy==3.1.1
++SQLAlchemy==2.1.10
+ Flask-Login==0.6.3
+ Flask-WTF==1.2.1
+ gunicorn==23.0.0
+diff --git a/scripts/download_models.py b/scripts/download_models.py
+new file mode 100644
+index 0000000..6184a74
+--- /dev/null
++++ b/scripts/download_models.py
+@@ -0,0 +1,27 @@
++"""Download YOLOX weights (Apache-2.0) and, with --sample, OpenCV's pedestrian test video."""
++import hashlib, os, sys, urllib.request
++
++YOLOX = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
++FILES = {
++    "yolox_tiny": (YOLOX + "yolox_tiny.onnx", "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7"),
++    "yolox_s": (YOLOX + "yolox_s.onnx", "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"),
++    "yolox_m": (YOLOX + "yolox_m.onnx", "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f"),
++    "vtest": ("https://raw.githubusercontent.com/opencv/opencv/4.10.0/samples/data/vtest.avi",
++              "45cddc9490be69345cbdab64ca583be65987e864ca408038e648db99e10516cf"),
++}
++folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
++names = [a for a in sys.argv[1:] if a != "--sample"] or ["yolox_s"]
++if "--sample" in sys.argv:
++    names.append("vtest")
++for name in names:
++    url, digest = FILES[name]
++    target = os.path.join(folder, name + (".avi" if name == "vtest" else ".onnx"))
++    if not os.path.exists(target):
++        print("Downloading", name)
++        urllib.request.urlretrieve(url, target + ".part")
++        os.replace(target + ".part", target)
++    with open(target, "rb") as f:
++        if hashlib.sha256(f.read()).hexdigest() != digest:
++            os.remove(target)
++            sys.exit(f"{name}: checksum mismatch, file removed")
++    print("OK", target)
+diff --git a/tests/test_phase0.py b/tests/test_phase0.py
+new file mode 100644
+index 0000000..b243f57
+--- /dev/null
++++ b/tests/test_phase0.py
+@@ -0,0 +1,32 @@
++import os, sys
++os.environ["DATABASE_URL"] = "sqlite://"
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import io, cv2, numpy as np, pytest
++import app as flask_app, mailer
++
++@pytest.mark.parametrize("settings", [{}, {"SMTP_FROM": "a@x.com"}, {"SMTP_USER": "u", "SMTP_PASSWORD": "p"},
++                                      {"SMTP_USER": "u", "SMTP_PASSWORD": "p", "SMTP_FROM": "a@x.com", "SMTP_PORT": "abc"}])
++def test_bad_mail_settings_never_raise(monkeypatch, settings):
++    for key in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM"): monkeypatch.delenv(key, raising=False)
++    monkeypatch.setenv("SMTP_HOST", "localhost")
++    for key, value in settings.items(): monkeypatch.setenv(key, value)
++    assert mailer.send_mail("b@x.com", "hello") in ("failed", "not configured: settings missing")
++
++def test_database_url_names_the_installed_driver():
++    f = flask_app.db_url
++    assert f("postgres://u@h/d") == f("postgresql://u@h/d") == "postgresql+psycopg2://u@h/d"
++    assert f("sqlite:///x.db") == "sqlite:///x.db" and f("postgresql+psycopg2://u@h/d") == "postgresql+psycopg2://u@h/d"
++
++def test_long_values_fit_their_columns(monkeypatch):
++    monkeypatch.setenv("PERSON_MODEL", "none")
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    c = flask_app.app.test_client()
++    assert b"limited to 100" in c.post("/register", data={"org": "o" * 101, "email": "o@x.com", "password": "password123"}).data
++    c.post("/register", data={"org": "p0", "email": "p0@x.com", "password": "password123"})
++    c.post("/sites", data={"name": "S" * 400})
++    png = cv2.imencode(".png", np.zeros((200, 200, 3), np.uint8))[1].tobytes()
++    c.post("/analyze", data={"site_id": 1, "file": (io.BytesIO(png), "f" * 400 + ".png")})
++    with flask_app.app.app_context():
++        assert len(flask_app.Site.query.one().name) == 150 and len(flask_app.Analysis.query.one().filename) <= 200
++        assert all(len(n.message) <= 300 for n in flask_app.Notification.query)

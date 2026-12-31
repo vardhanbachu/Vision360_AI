@@ -1,0 +1,566 @@
+diff --git a/app.py b/app.py
+index 03ab5ca..57a7620 100644
+--- a/app.py
++++ b/app.py
+@@ -9,7 +9,7 @@ from flask_wtf import CSRFProtect
+ from fpdf import FPDF
+ from werkzeug.security import check_password_hash, generate_password_hash
+ import detector
+-from mailer import send_mail
++from mailer import send_alert
+ 
+ app = Flask(__name__)
+ def db_url(raw):
+@@ -66,8 +66,13 @@ def roles(*allowed):
+         return inner
+     return deco
+ 
++class SiteStaff(db.Model):  # managers and safety officers with rows here see only those sites; none means all sites
++    id = Col(Int, primary_key=True); user_id = Col(Int, Fk("user.id"), index=True); site_id = Col(Int, Fk("site.id"))
+ def my_sites():
+     q = Site.query.filter_by(org=current_user.org)
++    if current_user.role in ("manager", "safety"):
++        assigned = [s.site_id for s in SiteStaff.query.filter_by(user_id=current_user.id)]
++        return q.filter(Site.id.in_(assigned)) if assigned else q
+     return q.filter_by(id=current_user.site_id) if current_user.role == "client" else q
+ def site_ids(): return [s.id for s in my_sites()]
+ def owned(model, i):
+@@ -83,7 +88,7 @@ def clip(model, field, text):
+ def notify(site, text, image=None, email=True):
+     for u in User.query.filter(User.org == site.org, User.role.in_(["admin", "manager", "safety", "client"])):
+         if u.role == "client" and u.site_id != site.id: continue
+-        db.session.add(Notification(user_id=u.id, message=clip(Notification, "message", text), email_status=send_mail(u.email, text, image) if email else "in-app only"))
++        db.session.add(Notification(user_id=u.id, message=clip(Notification, "message", text), email_status=send_alert(u.email, "VISION360 AI - Construction Safety Alert", text, image) if email else "in-app only"))
+ 
+ @app.route("/register", methods=["GET", "POST"])
+ def register():
+@@ -169,7 +174,7 @@ def analyze():
+             if peak is None or len(r["people"]) > len(peak["people"]): peak, peak_img, peak_stamp = r, img, stamp
+             for item in detector.REQUIRED:
+                 count = sum(p["ppe"].get(item) == "no" for p in r["people"])
+-                if count > violations.get(item, (0,))[0]: violations[item] = (count, stamp, r["image"])
++                if count > violations.get(item, (0,))[0]: violations[item] = (count, stamp, r["image"], [(p["number"], p["confidence"]) for p in r["people"] if p["ppe"].get(item) == "no"])
+     except Exception:
+         app.logger.exception("analysis failed"); peak = None
+     if peak is None:
+@@ -186,10 +191,9 @@ def analyze():
+         db.session.add(PersonResult(analysis=a, number=p["number"], confidence=p["confidence"], status=p["status"], frame_time=peak_stamp,
+                                     x=p["box"][0], y=p["box"][1], w=p["box"][2], h=p["box"][3], evidence=crop(peak_img, p["box"]),
+                                     **{k: p["ppe"].get(k) for k in ("helmet", "vest", "gloves", "boots")}))
+-    for item, (num, stamp, image) in violations.items():
+-        title = f"Possible missing {item} ({num})"; severity = "High" if item == "helmet" else "Medium"
+-        db.session.add(Incident(analysis=a, title=clip(Incident, "title", title), severity=severity, video_time=stamp, evidence=image))
+-        notify(site, f"{site.name}: {title}. Severity {severity}. {now():%Y-%m-%d %H:%M} UTC. {stamp}", image)
++    import incidents
++    for item, (num, stamp, image, workers) in violations.items():
++        incidents.handle_violation(a, site, item, num, stamp, image, workers)
+     notify(site, f"{site.name}: analysis of {a.filename} completed.", email=False)
+     db.session.commit()
+     return redirect(url_for("report", i=a.id))
+diff --git a/incidents.py b/incidents.py
+new file mode 100644
+index 0000000..cf2320b
+--- /dev/null
++++ b/incidents.py
+@@ -0,0 +1,169 @@
++"""Incidents: automatic creation, severity, duplicate suppression, assignment, corrective actions, history and targeted alerts."""
++import os
++from datetime import datetime, timedelta
++from flask import Blueprint, abort, flash, redirect, render_template, request, url_for
++from flask_login import current_user
++from app import app, db, roles, owned, now, clip, Analysis, Incident, Notification, Site, SiteStaff, User, STATUSES
++from mailer import send_alert
++from ui import pill, when
++
++Col, Int, Str, Fk = db.Column, db.Integer, db.String, db.ForeignKey
++LEVELS, BASE, DONE = ["Low", "Medium", "High", "Critical"], {"helmet": "High", "vest": "Medium", "gloves": "Low", "boots": "Low"}, ("Resolved", "Closed")
++STAFF = ("admin", "manager", "safety")
++
++class IncidentInfo(db.Model):  # extra fields for an incident (new table; old incidents simply have no row)
++    incident_id = Col(Int, Fk("incident.id"), primary_key=True); violation_type = Col(Str(40)); source = Col(Str(200)); workers = Col(db.Text); worker_count = Col(Int)
++    assignee_id = Col(Int, Fk("user.id")); created = Col(db.DateTime, default=now); last_seen = Col(db.DateTime, default=now); repeats = Col(Int, default=0)
++class IncidentEvent(db.Model):
++    id = Col(Int, primary_key=True); incident_id = Col(Int, Fk("incident.id"), index=True); user_id = Col(Int); kind = Col(Str(20)); text = Col(Str(500)); created = Col(db.DateTime, default=now)
++class CorrectiveAction(db.Model):
++    id = Col(Int, primary_key=True); incident_id = Col(Int, Fk("incident.id"), index=True); text = Col(Str(300)); due = Col(db.Date); assignee_id = Col(Int)
++    done = Col(db.Boolean, default=False); created = Col(db.DateTime, default=now); done_at = Col(db.DateTime)
++class NotificationMeta(db.Model):  # links a notification to its incident
++    notification_id = Col(Int, Fk("notification.id"), primary_key=True); incident_id = Col(Int, Fk("incident.id"))
++
++def number(name, default):
++    try: return int(os.getenv(name, default))
++    except ValueError: return default
++
++def severity(item, workers):
++    """Base level per PPE item, one level higher when INCIDENT_ESCALATE_AT (default 3) or more workers are affected."""
++    level = LEVELS.index(BASE.get(item, "Medium")) + (workers >= number("INCIDENT_ESCALATE_AT", 3))
++    return LEVELS[min(level, 3)]
++
++def event(incident_id, kind, text, user=None):
++    db.session.add(IncidentEvent(incident_id=incident_id, user_id=user.id if user else None, kind=kind, text=clip(IncidentEvent, "text", text)))
++
++def link(incident_id):
++    return os.getenv("SITE_URL", "").rstrip("/") + f"/incidents/{incident_id}"
++
++def recipients(site):
++    """Admins, managers and safety officers responsible for the site, and clients of that site. Operators are not alerted."""
++    out = []
++    for u in User.query.filter_by(org=site.org):
++        if u.role == "admin" or (u.role == "client" and u.site_id == site.id): out.append(u)
++        elif u.role in ("manager", "safety"):
++            assigned = {s.site_id for s in SiteStaff.query.filter_by(user_id=u.id)}
++            if not assigned or site.id in assigned: out.append(u)
++    return out
++
++def alert(users, incident, short, details, image=None):
++    for u in users:
++        n = Notification(user_id=u.id, message=clip(Notification, "message", short), email_status=send_alert(u.email, "VISION360 AI - Construction Safety Alert", details, image))
++        db.session.add(n); db.session.flush(); db.session.add(NotificationMeta(notification_id=n.id, incident_id=incident.id))
++
++def describe(a, site, incident, info, extra=""):
++    nums = info.workers or "none recorded"
++    return (f"Site: {site.name}\nViolation: {incident.title} (AI detection, needs human review)\nSeverity: {incident.severity}\nAffected workers: {info.worker_count} (detections {nums})\n"
++            f"Source: {a.filename}{' at ' + incident.video_time if incident.video_time else ''}\nDetected: {when(a.created)} UTC\nStatus: {incident.status}\nReview: {link(incident.id)}\n{extra}"
++            "Recommended action: review the evidence and make sure the workers follow the PPE rules. The evidence image is attached to this email.")
++
++def handle_violation(a, site, item, count, stamp, image, workers):
++    """Create an incident and alert the right people, or record a repeat if the same problem is already open."""
++    vtype = f"missing_{item}"; cutoff = now() - timedelta(minutes=number("INCIDENT_DEDUPE_MINUTES", 60))
++    same = (Incident.query.join(Analysis, Incident.analysis_id == Analysis.id).join(IncidentInfo, IncidentInfo.incident_id == Incident.id)
++            .filter(Analysis.site_id == site.id, IncidentInfo.violation_type == vtype, Incident.status.notin_(DONE), IncidentInfo.last_seen >= cutoff).first())
++    if same:
++        info = db.session.get(IncidentInfo, same.id); info.repeats += 1; info.last_seen = now()
++        event(same.id, "repeat", f"Detected again in {a.filename}{' at ' + stamp if stamp else ''}: {count} worker(s). No new alert sent.")
++        return same
++    inc = Incident(analysis=a, title=clip(Incident, "title", f"Possible missing {item} ({count})"), severity=severity(item, count), video_time=stamp, evidence=image)
++    db.session.add(inc); db.session.flush()
++    info = IncidentInfo(incident_id=inc.id, violation_type=vtype, source=a.filename, worker_count=count, workers=", ".join(f"#{n}" + ("" if c is None else f" ({c:.2f})") for n, c in workers))
++    db.session.add(info); event(inc.id, "created", f"Created automatically from an AI detection in {a.filename}. Severity {inc.severity}.")
++    alert(recipients(site), inc, f"[{inc.severity}] {site.name}: {inc.title}. {a.filename}", describe(a, site, inc, info), image)
++    return inc
++
++bp = Blueprint("incidents", __name__)
++
++def staff_for(site):
++    return [u for u in recipients(site) if u.role in ("manager", "safety")]
++
++@bp.route("/incidents/<int:i>")
++@roles("admin", "manager", "safety", "client")
++def detail(i):
++    inc = owned(Incident, i); info = db.session.get(IncidentInfo, i); site = inc.analysis.site
++    users = {u.id: u.email for u in User.query.filter_by(org=current_user.org)}
++    actions = CorrectiveAction.query.filter_by(incident_id=i).order_by(CorrectiveAction.id).all()
++    return render_template("incident_detail.html", title=f"Incident #{i}", inc=inc, info=info, a=inc.analysis, site=site, users=users, pill=pill, when=when, actions=actions,
++                           events=IncidentEvent.query.filter_by(incident_id=i).order_by(IncidentEvent.id).all(), staff=staff_for(site), statuses=STATUSES, can_edit=current_user.role in STAFF,
++                           can_assign=current_user.role in ("admin", "manager"), assignee=users.get(info.assignee_id) if info else None)
++
++def ensure_info(inc):
++    info = db.session.get(IncidentInfo, inc.id)
++    if not info:
++        info = IncidentInfo(incident_id=inc.id, violation_type="unknown (recorded before Phase 3)", source=inc.analysis.filename, worker_count=0, workers=""); db.session.add(info)
++    return info
++
++def back(i): return redirect(url_for("incidents.detail", i=i))
++
++@bp.post("/incidents/<int:i>/assign")
++@roles("admin", "manager")
++def assign(i):
++    inc, info = owned(Incident, i), None
++    user = next((u for u in staff_for(inc.analysis.site) if u.id == request.form.get("user_id", type=int)), None)
++    if not user: flash("Choose a manager or safety officer who is responsible for this site."); return back(i)
++    info = ensure_info(inc); info.assignee_id = user.id
++    if inc.status in ("Open", "Under Review"): inc.status = "Assigned"
++    event(i, "assign", f"Assigned to {user.email}.", current_user); db.session.flush()
++    alert([user], inc, f"Assigned to you: incident #{i} {inc.title} at {inc.analysis.site.name}", describe(inc.analysis, inc.analysis.site, inc, info, f"Assigned to you by {current_user.email}.\n"), inc.evidence)
++    db.session.commit(); flash(f"Assigned to {user.email}."); return back(i)
++
++@bp.post("/incidents/<int:i>/status")
++@roles(*STAFF)
++def set_status(i):
++    inc, status = owned(Incident, i), request.form.get("status")
++    info = ensure_info(inc)
++    if status not in STATUSES: abort(400)
++    if status == "Assigned" and not info.assignee_id: flash("Assign the incident to someone first."); return back(i)
++    if status == "Closed" and current_user.role == "safety": flash("Only a manager or administrator can close an incident."); return back(i)
++    inc.status = status; event(i, "status", f"Status changed to {status}. {request.form.get('comment', '')[:300]}", current_user)
++    if status in DONE:
++        db.session.flush(); alert(recipients(inc.analysis.site), inc, f"Incident #{i} {status.lower()}: {inc.title} at {inc.analysis.site.name}", describe(inc.analysis, inc.analysis.site, inc, info, f"{status} by {current_user.email}.\n"))
++    db.session.commit(); return back(i)
++
++@bp.post("/incidents/<int:i>/comment")
++@roles(*STAFF)
++def comment(i):
++    inc, text = owned(Incident, i), request.form.get("text", "").strip()
++    if text: event(i, "comment", text, current_user); db.session.commit()
++    return back(i)
++
++@bp.post("/incidents/<int:i>/actions")
++@roles(*STAFF)
++def add_action(i):
++    inc, text = owned(Incident, i), request.form.get("text", "").strip()
++    who = next((u for u in staff_for(inc.analysis.site) if u.id == request.form.get("user_id", type=int)), None)
++    try: due = datetime.strptime(request.form["due"], "%Y-%m-%d").date() if request.form.get("due") else None
++    except ValueError: flash("Dates must look like 2026-12-31."); return back(i)
++    if text:
++        db.session.add(CorrectiveAction(incident_id=i, text=clip(CorrectiveAction, "text", text), due=due, assignee_id=who.id if who else None))
++        event(i, "action", f"Corrective action added: {text[:200]}", current_user); db.session.commit()
++    return back(i)
++
++@bp.post("/actions/<int:i>/done")
++@roles(*STAFF)
++def finish_action(i):
++    act = db.get_or_404(CorrectiveAction, i); owned(Incident, act.incident_id)
++    if not act.done: act.done, act.done_at = True, now(); event(act.incident_id, "action", f"Corrective action completed: {act.text[:200]}", current_user); db.session.commit()
++    return back(act.incident_id)
++
++@bp.post("/users/assign")
++@roles("admin")
++def assign_staff():
++    user, site = db.session.get(User, request.form.get("user_id", type=int)), db.session.get(Site, request.form.get("site_id", type=int))
++    if user and site and user.org == current_user.org == site.org and user.role in ("manager", "safety"):
++        if not SiteStaff.query.filter_by(user_id=user.id, site_id=site.id).first(): db.session.add(SiteStaff(user_id=user.id, site_id=site.id)); db.session.commit()
++        flash(f"{user.email} is now assigned to {site.name}.")
++    else: flash("Choose a manager or safety officer and a site of your organization.")
++    return redirect(url_for("ui.users"))
++
++@bp.post("/users/unassign")
++@roles("admin")
++def unassign_staff():
++    user = db.session.get(User, request.form.get("user_id", type=int))
++    if user and user.org == current_user.org:
++        SiteStaff.query.filter_by(user_id=user.id).delete(); db.session.commit(); flash(f"{user.email} can see all sites again.")
++    return redirect(url_for("ui.users"))
++
++app.register_blueprint(bp)
+diff --git a/mailer.py b/mailer.py
+index cd9dc3d..f1ecb83 100644
+--- a/mailer.py
++++ b/mailer.py
+@@ -25,3 +25,27 @@ def send_mail(to, text, image=None):
+     except Exception:
+         log.exception("Email failed")
+         return "failed"
++
++BREVO_URL = "https://api.brevo.com/v3/smtp/email"
++
++def send_brevo(to, subject, text, image=None):
++    """Brevo transactional email over HTTPS. The status only says what Brevo answered; delivery is NOT confirmed."""
++    import base64, json, urllib.error, urllib.request
++    key, sender = os.getenv("BREVO_API_KEY"), os.getenv("MAIL_FROM_EMAIL")
++    if not key or not sender:
++        return "not configured: MAIL_FROM_EMAIL missing" if key else "not configured"
++    body = {"sender": {"email": sender, "name": os.getenv("MAIL_FROM_NAME", "VISION360 AI")}, "to": [{"email": to}], "subject": subject, "textContent": text}
++    if image: body["attachment"] = [{"name": "evidence.jpg", "content": base64.b64encode(image).decode()}]
++    request = urllib.request.Request(BREVO_URL, json.dumps(body).encode(), {"api-key": key, "content-type": "application/json", "accept": "application/json"})
++    try:
++        with urllib.request.urlopen(request, timeout=10) as response:
++            return "accepted by Brevo (delivery not confirmed)" if response.status in (200, 201, 202) else f"failed: HTTP {response.status}"
++    except urllib.error.HTTPError as error:
++        log.warning("Brevo rejected the email: HTTP %s", error.code); return f"failed: HTTP {error.code}"
++    except Exception:
++        log.warning("Brevo request failed"); return "failed: no response from Brevo"
++
++def send_alert(to, subject, text, image=None):
++    """Brevo when BREVO_API_KEY is set, otherwise SMTP when SMTP_HOST is set, otherwise 'not configured'."""
++    if os.getenv("BREVO_API_KEY"): return send_brevo(to, subject, text, image)
++    return send_mail(to, text, image)
+diff --git a/templates/incident_detail.html b/templates/incident_detail.html
+new file mode 100644
+index 0000000..804fe73
+--- /dev/null
++++ b/templates/incident_detail.html
+@@ -0,0 +1,19 @@
++{% extends "base.html" %}{% from "_widgets.html" import kpi, table %}{% block body %}
++{% if not info %}<div class="msg">This incident was recorded before incident tracking was added, so some details are missing. You can still assign it and add actions.</div>{% endif %}
++<div class="grid kpis"><div class="card kpi"><span>Severity</span><b>{{ inc.severity }}</b></div><div class="card kpi"><span>Status</span><b style="font-size:20px">{{ inc.status }}</b></div>
++<div class="card kpi"><span>Assigned to</span><b style="font-size:16px">{{ assignee or "Unassigned" }}</b></div><div class="card kpi"><span>Repeat detections</span><b>{{ info.repeats if info else 0 }}</b><small>no new alerts sent</small></div></div>
++<div class="grid two"><div class="card"><h2>{{ inc.title }}</h2><img src="/evidence/incident/{{ inc.id }}" alt="Evidence" style="max-width:100%;border-radius:8px"><p class="note">Annotated frame from the detection. AI observations need human review.</p></div>
++<div class="card"><h2>Details</h2>{{ table(["Field", "Value"], [["Site", site.name], ["Violation", info.violation_type.replace("_", " ") if info else "unknown"], ["Source", a.filename], ["Video time", inc.video_time or "image"], ["Detected (UTC)", when(a.created)],
++["Affected workers", (info.worker_count|string ~ " (detections " ~ info.workers ~ ")") if info and info.worker_count else "not recorded"]]) }}
++<p class="note">Detection numbers refer to the boxes in the evidence image. They are not identities.</p>
++<p><a href="{{ url_for('report', i=a.id) }}">Open the full analysis report</a></p></div></div><br>
++{% if can_edit %}<div class="grid two"><div class="card"><h2>Review</h2>
++{% if can_assign %}<form class="inline" method="post" action="{{ url_for('incidents.assign', i=inc.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><select name="user_id" required>{% for u in staff %}<option value="{{ u.id }}">{{ u.email }} ({{ u.role }})</option>{% endfor %}</select><button class="warn">Assign</button></form>{% endif %}
++<form class="inline" method="post" action="{{ url_for('incidents.set_status', i=inc.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><select name="status">{% for s in statuses %}<option {{ 'selected' if s == inc.status }}>{{ s }}</option>{% endfor %}</select><input name="comment" maxlength="300" placeholder="Comment (optional)"><button>Update status</button></form>
++<form class="inline" method="post" action="{{ url_for('incidents.comment', i=inc.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input name="text" maxlength="500" placeholder="Add a comment" required><button>Comment</button></form></div>
++<div class="card"><h2>Add corrective action</h2><form class="inline" method="post" action="{{ url_for('incidents.add_action', i=inc.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input name="text" maxlength="300" placeholder="What must be done" required><input type="date" name="due"><select name="user_id"><option value="">Anyone</option>{% for u in staff %}<option value="{{ u.id }}">{{ u.email }}</option>{% endfor %}</select><button>Add</button></form></div></div><br>{% endif %}
++<div class="card"><h2>Corrective actions</h2><table><tr><th>Action</th><th>Responsible</th><th>Due</th><th>State</th>{% if can_edit %}<th></th>{% endif %}</tr>
++{% for x in actions %}<tr><td>{{ x.text }}</td><td>{{ users.get(x.assignee_id, "Anyone") }}</td><td>{{ x.due or "" }}</td><td><span class="pill {{ 'ok' if x.done else 'warn' }}">{{ "Done " ~ when(x.done_at) if x.done else "Open" }}</span></td>
++{% if can_edit %}<td>{% if not x.done %}<form method="post" action="{{ url_for('incidents.finish_action', i=x.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>Mark done</button></form>{% endif %}</td>{% endif %}</tr>
++{% else %}<tr><td colspan="5" class="note">No corrective actions yet.</td></tr>{% endfor %}</table></div><br>
++<div class="card"><h2>History</h2><table><tr><th>Time (UTC)</th><th>By</th><th>Type</th><th>Details</th></tr>{% for e in events %}<tr><td>{{ when(e.created) }}</td><td>{{ users.get(e.user_id, "System") }}</td><td>{{ e.kind }}</td><td>{{ e.text }}</td></tr>{% endfor %}</table></div>{% endblock %}
+diff --git a/templates/list_page.html b/templates/list_page.html
+index 6fa144b..c78a3dc 100644
+--- a/templates/list_page.html
++++ b/templates/list_page.html
+@@ -1,6 +1,6 @@
+ {% extends "base.html" %}{% from "_widgets.html" import table %}{% block body %}
+ {% if note %}<p class="note">{{ note }}</p>{% endif %}
+ {% if filters %}<form class="inline" method="get">{% for f in filters %}{% if f.options is defined %}<select name="{{ f.name }}"><option value="">{{ f.label }}</option>{% for v, t in f.options %}<option value="{{ v }}" {{ 'selected' if request.args.get(f.name) == v|string }}>{{ t }}</option>{% endfor %}</select>{% else %}<input type="date" name="{{ f.name }}" value="{{ request.args.get(f.name, '') }}" title="{{ f.label }}">{% endif %}{% endfor %}<button>Filter</button></form>{% endif %}
+-{% if add %}<form class="inline card" method="post" action="{{ add.action }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% for f in add.fields %}{% if f.options is defined %}<select name="{{ f.name }}">{% for v, t in f.options %}<option value="{{ v }}">{{ t }}</option>{% endfor %}</select>{% else %}<input name="{{ f.name }}" type="{{ f.type|default('text') }}" placeholder="{{ f.label }}" required>{% endif %}{% endfor %}<button class="warn">{{ add.button }}</button></form>{% endif %}
++{% for form in ([add] if add else []) + (adds or []) %}<form class="inline card" method="post" action="{{ form.action }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% for f in form.fields %}{% if f.options is defined %}<select name="{{ f.name }}">{% for v, t in f.options %}<option value="{{ v }}">{{ t }}</option>{% endfor %}</select>{% else %}<input name="{{ f.name }}" type="{{ f.type|default('text') }}" placeholder="{{ f.label }}" required>{% endif %}{% endfor %}<button class="warn">{{ form.button }}</button></form>{% endfor %}
+ {% if mark %}<form method="post" action="{{ url_for('ui.mark_read') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>Mark all as read</button></form><br>{% endif %}
+ <div class="card">{{ table(columns, rows, empty|default("Nothing to show yet.")) }}</div>{% endblock %}
+diff --git a/tests/test_incidents.py b/tests/test_incidents.py
+new file mode 100644
+index 0000000..23acae0
+--- /dev/null
++++ b/tests/test_incidents.py
+@@ -0,0 +1,189 @@
++"""Incidents and alerts. PPE evidence and the Brevo HTTP call are stand-ins (mocked), so these tests check our logic, not model accuracy or real delivery."""
++import io, json, os, sys, urllib.error
++os.environ["DATABASE_URL"] = "sqlite://"
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import cv2, numpy as np, pytest
++import app as flask_app, detector, incidents, mailer, person_detector as pd
++
++PW = "password123"
++ONE = [((100, 50, 200, 400), 0.91)]
++THREE = ONE + [((330, 50, 200, 400), 0.8), ((560, 50, 200, 400), 0.7)]
++HEAD = {"helmet": [[170, 60, 60, 50]], "vest": [[170, 200, 60, 80]]}
++def png(): return cv2.imencode(".png", np.full((600, 800, 3), 80, np.uint8))[1].tobytes()
++
++class Env:
++    def __init__(self, monkeypatch):
++        self.mp, self.people, self.missing = monkeypatch, ONE, ("helmet",)
++        monkeypatch.setattr(pd, "detect_people", lambda img: self.people)
++        monkeypatch.setattr(detector, "model_path", lambda: "stand-in")
++        monkeypatch.setattr(detector, "yolo", self.yolo)
++    def yolo(self, img, path, conf=None):
++        found = []
++        for i, (box, _) in enumerate(self.people):
++            x = box[0]
++            for item, label_no, label_yes, y in (("helmet", "nohardhat", "hardhat", 60), ("vest", "nosafetyvest", "safetyvest", 200)):
++                found.append((label_no if item in self.missing else label_yes, [x + 70, y, 60, 50 if item == "helmet" else 80], 0.9))
++        return found, ["person", "hardhat", "nohardhat", "safetyvest", "nosafetyvest"]
++    def upload(self, client, site=1, name="cam.png"):
++        return client.post("/analyze", data={"site_id": site, "file": (io.BytesIO(png()), name)})
++
++@pytest.fixture
++def world(monkeypatch):
++    for key in list(os.environ):
++        if key.startswith(("PERSON_", "PPE_", "BREVO_", "MAIL_", "SMTP_", "SITE_URL", "INCIDENT_")): monkeypatch.delenv(key)
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    env, w = Env(monkeypatch), {}
++    admin = flask_app.app.test_client(); admin.post("/register", data={"org": "inc", "email": "admin@x.com", "password": PW}); w["admin"] = admin
++    admin.post("/sites", data={"name": "North"}); admin.post("/sites", data={"name": "South"})
++    for name, role, site in (("mgr", "manager", 1), ("mgr_south", "manager", 2), ("mgr_all", "manager", 1), ("safe", "safety", 1), ("op", "operator", 1), ("cl", "client", 1), ("cl_south", "client", 2)):
++        admin.post("/users", data={"email": f"{name}@x.com", "password": PW, "role": role, "site_id": site})
++        c = flask_app.app.test_client(); c.post("/login", data={"email": f"{name}@x.com", "password": PW}); w[name] = c
++    ids = {}
++    with flask_app.app.app_context(): ids = {u.email.split("@")[0]: u.id for u in flask_app.User.query}
++    admin.post("/users/assign", data={"user_id": ids["mgr"], "site_id": 1}); admin.post("/users/assign", data={"user_id": ids["mgr_south"], "site_id": 2})
++    w["ids"] = ids
++    return env, w
++
++def notes(email):
++    with flask_app.app.app_context():
++        u = flask_app.User.query.filter_by(email=email).one()
++        return [(n.message, n.email_status) for n in flask_app.Notification.query.filter_by(user_id=u.id)]
++
++def test_violation_creates_one_incident_with_details_and_targeted_alerts(world):
++    env, w = world; env.upload(w["admin"])
++    with flask_app.app.app_context():
++        inc = flask_app.Incident.query.one(); info = incidents.IncidentInfo.query.one()
++        assert (inc.severity, inc.status, info.violation_type, info.worker_count) == ("High", "Open", "missing_helmet", 1) and info.workers == "#1 (0.91)" and inc.evidence[:2] == b"\xff\xd8"
++        assert incidents.IncidentEvent.query.one().kind == "created" and flask_app.Analysis.query.one().site.name == "North"
++    for who in ("admin", "mgr", "mgr_all", "safe", "cl"):
++        msgs = [m for m, _ in notes(f"{who}@x.com") if "missing helmet" in m]
++        assert len(msgs) == 1 and "[High] North" in msgs[0] and "cam.png" in msgs[0], who
++    for who in ("mgr_south", "cl_south", "op"):
++        assert not [m for m, _ in notes(f"{who}@x.com") if "missing" in m], who                  # other site, or not an alert recipient
++    assert [status for m, status in notes("cl@x.com") if "missing" in m] == ["not configured"]                      # honest: no email provider configured
++
++def test_alert_links_open_for_authorized_users_only(world):
++    env, w = world; env.upload(w["admin"])
++    page = w["cl"].get("/notifications").data.decode()
++    assert "Open incident" in page and "/incidents/1" in page
++    for who in ("admin", "mgr", "safe", "cl"): assert w[who].get("/incidents/1").status_code == 200, who
++    for who in ("mgr_south", "cl_south"): assert w[who].get("/incidents/1").status_code == 404, who
++    assert w["op"].get("/incidents/1").status_code == 403 and w["mgr_south"].get("/evidence/incident/1").status_code == 404
++    other = flask_app.app.test_client(); other.post("/register", data={"org": "o2", "email": "o2@x.com", "password": PW})
++    assert other.get("/incidents/1").status_code == 404 and "missing" not in other.get("/notifications").data.decode()
++    assert "Possible missing helmet" in w["cl"].get("/incidents").data.decode() and "Possible missing" not in w["cl_south"].get("/incidents").data.decode()
++
++@pytest.mark.parametrize("missing, people, expected", [(("helmet",), ONE, "High"), (("helmet",), THREE, "Critical"), (("vest",), ONE, "Medium"), (("vest",), THREE, "High")])
++def test_severity_levels(world, missing, people, expected):
++    env, w = world; env.missing, env.people = missing, people; env.upload(w["admin"])
++    with flask_app.app.app_context(): assert flask_app.Incident.query.one().severity == expected
++def test_low_level_and_escalation_function(): assert incidents.severity("gloves", 1) == "Low" and incidents.severity("boots", 5) == "Medium" and incidents.severity("helmet", 9) == "Critical"
++
++def test_repeat_detections_do_not_create_duplicate_incidents_or_alerts(world, monkeypatch):
++    env, w = world; env.upload(w["admin"]); before = len(notes("cl@x.com"))
++    env.upload(w["admin"], name="again.png"); env.upload(w["admin"], name="third.png")
++    with flask_app.app.app_context():
++        assert flask_app.Incident.query.count() == 1 and incidents.IncidentInfo.query.one().repeats == 2
++        assert sum(e.kind == "repeat" for e in incidents.IncidentEvent.query) == 2
++    assert len(notes("cl@x.com")) == before + 2 and "Repeat detections" in w["admin"].get("/incidents/1").data.decode()       # only the two "analysis completed" notices
++    assert [m for m, _ in notes("cl@x.com")].count([m for m, _ in notes("cl@x.com") if "missing helmet" in m][0]) == 1
++    env.upload(w["admin"], site=2, name="south.png")                                                  # another site is a different incident
++    env.missing = ("vest",); env.upload(w["admin"], name="vest.png")                                  # another violation type too
++    with flask_app.app.app_context(): assert flask_app.Incident.query.count() == 3
++
++def test_resolved_incidents_and_expired_windows_start_new_incidents(world, monkeypatch):
++    env, w = world; env.upload(w["admin"])
++    w["admin"].post("/incidents/1/status", data={"status": "Resolved"}); env.upload(w["admin"], name="b.png")
++    with flask_app.app.app_context(): assert flask_app.Incident.query.count() == 2
++    monkeypatch.setenv("INCIDENT_DEDUPE_MINUTES", "0"); env.upload(w["admin"], name="c.png")
++    with flask_app.app.app_context(): assert flask_app.Incident.query.count() == 3
++
++def test_unknown_results_create_no_incident(world, monkeypatch):
++    env, w = world; env.missing = (); env.upload(w["admin"])
++    monkeypatch.setattr(detector, "model_path", lambda: None); env.upload(w["admin"], name="nomodel.png")
++    with flask_app.app.app_context(): assert flask_app.Incident.query.count() == 0
++
++def test_assignment_by_manager_notifies_only_the_assignee(world):
++    env, w = world; env.upload(w["admin"]); safe = w["ids"]["safe"]; before = {u: len(notes(f"{u}@x.com")) for u in ("safe", "cl", "mgr")}
++    assert "Assigned to" in w["mgr"].post("/incidents/1/assign", data={"user_id": safe}, follow_redirects=True).data.decode()
++    with flask_app.app.app_context():
++        assert flask_app.Incident.query.one().status == "Assigned" and incidents.IncidentInfo.query.one().assignee_id == safe
++        assert "safe@x.com" in [e.text for e in incidents.IncidentEvent.query if e.kind == "assign"][0]
++    assert len(notes("safe@x.com")) == before["safe"] + 1 and len(notes("cl@x.com")) == before["cl"] and notes("safe@x.com")[-1][0].startswith("Assigned to you")
++    assert "safe@x.com" in w["mgr"].get("/incidents").data.decode()
++    for bad in (w["ids"]["cl"], w["ids"]["mgr_south"], w["ids"]["op"], 999):
++        assert "Choose a manager" in w["admin"].post("/incidents/1/assign", data={"user_id": bad}, follow_redirects=True).data.decode()
++    assert w["safe"].post("/incidents/1/assign", data={"user_id": safe}).status_code == 403 and w["cl"].post("/incidents/1/assign", data={"user_id": safe}).status_code == 403
++    assert w["mgr_south"].post("/incidents/1/assign", data={"user_id": safe}).status_code == 404
++
++def test_status_comments_history_and_permissions(world):
++    env, w = world; env.upload(w["admin"])
++    assert "Assign the incident" in w["mgr"].post("/incidents/1/status", data={"status": "Assigned"}, follow_redirects=True).data.decode()
++    w["safe"].post("/incidents/1/status", data={"status": "Under Review", "comment": "looking"}); w["safe"].post("/incidents/1/comment", data={"text": "Spoke to the foreman"})
++    assert "Only a manager" in w["safe"].post("/incidents/1/status", data={"status": "Closed"}, follow_redirects=True).data.decode()
++    assert w["safe"].post("/incidents/1/status", data={"status": "bogus"}).status_code == 400
++    before = len(notes("cl@x.com")); w["mgr"].post("/incidents/1/status", data={"status": "Resolved", "comment": "fixed"})
++    page = w["cl"].get("/incidents/1").data.decode()
++    assert "Spoke to the foreman" in page and "Under Review" in page and "safe@x.com" in page and "Status changed to Resolved. fixed" in page
++    assert len(notes("cl@x.com")) == before + 1 and "resolved" in notes("cl@x.com")[-1][0] and "Mark done" not in page and "Update status" not in page
++    for url in ("status", "comment", "actions"): assert w["cl"].post(f"/incidents/1/{url}", data={"status": "Closed", "text": "x"}).status_code == 403
++    assert w["op"].post("/incidents/1/comment", data={"text": "x"}).status_code == 403
++
++def test_corrective_actions(world):
++    env, w = world; env.upload(w["admin"])
++    w["mgr"].post("/incidents/1/actions", data={"text": "Toolbox talk on helmets", "due": "2030-01-31", "user_id": w["ids"]["safe"]})
++    assert "must look like" in w["mgr"].post("/incidents/1/actions", data={"text": "x", "due": "soon"}, follow_redirects=True).data.decode()
++    page = w["cl"].get("/incidents/1").data.decode(); assert "Toolbox talk on helmets" in page and "2030-01-31" in page and "safe@x.com" in page
++    assert w["cl"].post("/actions/1/done").status_code == 403 and w["mgr_south"].post("/actions/1/done").status_code == 404
++    w["safe"].post("/actions/1/done"); assert "Done " in w["admin"].get("/incidents/1").data.decode() and "Mark done" not in w["admin"].get("/incidents/1").data.decode()
++    with flask_app.app.app_context(): assert [e.kind for e in incidents.IncidentEvent.query][-2:] == ["action", "action"]
++
++def test_staff_site_assignment_limits_access_and_alerts(world):
++    env, w = world
++    assert "North" in w["mgr"].get("/sites").data.decode() and "South" not in w["mgr"].get("/sites").data.decode()     # assigned to North only
++    assert "South" in w["mgr_all"].get("/sites").data.decode()                                                         # no assignment means all sites
++    assert w["mgr"].post("/users/assign", data={"user_id": 1, "site_id": 1}).status_code == 403
++    w["admin"].post("/users/unassign", data={"user_id": w["ids"]["mgr"]}); assert "South" in w["mgr"].get("/sites").data.decode()
++    assert "Managers and safety officers with no site assignment" in w["admin"].get("/users").data.decode()
++
++def test_legacy_incident_without_new_fields_still_opens_and_can_be_managed(world):
++    env, w = world
++    with flask_app.app.app_context():
++        a = flask_app.Analysis(site_id=1, filename="old.jpg", total=1, compliant=0, non_compliant=0, uncertain=1, engine="old", evidence=png())
++        flask_app.db.session.add(a); flask_app.db.session.add(flask_app.Incident(analysis=a, title="Old incident", severity="High", status="Open", evidence=png())); flask_app.db.session.commit()
++    assert "recorded before incident tracking" in w["admin"].get("/incidents/1").data.decode()
++    w["admin"].post("/incidents/1/status", data={"status": "Under Review"}); assert "Under Review" in w["admin"].get("/incidents/1").data.decode()
++
++class FakeResponse:
++    def __init__(self, status=201): self.status = status
++    def __enter__(self): return self
++    def __exit__(self, *a): return False
++
++def test_brevo_request_is_built_correctly_and_status_is_honest(world, monkeypatch):  # mocked HTTP: no real email is sent
++    env, w = world; sent = []
++    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: sent.append(req) or FakeResponse(201))
++    monkeypatch.setenv("BREVO_API_KEY", "test-key"); monkeypatch.setenv("MAIL_FROM_EMAIL", "alerts@example.com"); monkeypatch.setenv("SITE_URL", "https://v360.example.com/")
++    env.upload(w["admin"])
++    req = next(r for r in sent if "cl@x.com" in r.data.decode()); body = json.loads(req.data)
++    assert req.full_url == "https://api.brevo.com/v3/smtp/email" and req.get_header("Api-key") == "test-key" and body["sender"]["email"] == "alerts@example.com"
++    for part in ("Site: North", "missing helmet", "Severity: High", "Affected workers: 1 (detections #1 (0.91))", "cam.png", "Detected:", "https://v360.example.com/incidents/1", "needs human review"): assert part in body["textContent"], part
++    assert body["attachment"][0]["content"][:4] == "/9j/" and body["subject"].startswith("VISION360 AI")                  # base64 JPEG evidence
++    assert len(sent) == 5 and {s for _, s in notes("cl@x.com")} == {"accepted by Brevo (delivery not confirmed)", "in-app only"}
++    assert "delivered" not in " ".join(s for _, s in notes("cl@x.com") if "accepted" in s).replace("delivery not confirmed", "")
++
++def test_email_failures_never_block_incidents_or_in_app_alerts(world, monkeypatch):  # mocked HTTP
++    env, w = world
++    def boom(req, timeout=None): raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
++    monkeypatch.setattr("urllib.request.urlopen", boom); monkeypatch.setenv("BREVO_API_KEY", "bad"); monkeypatch.setenv("MAIL_FROM_EMAIL", "a@example.com")
++    env.upload(w["admin"])
++    assert "failed: HTTP 401" in [s for m, s in notes("cl@x.com") if "missing" in m] and "bad" not in " ".join(s for _, s in notes("cl@x.com"))
++    with flask_app.app.app_context(): assert flask_app.Incident.query.count() == 1
++    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=None: (_ for _ in ()).throw(OSError("down")))
++    assert mailer.send_brevo("x@x.com", "s", "t") == "failed: no response from Brevo"
++
++@pytest.mark.parametrize("env_vars, expected", [({}, "not configured"), ({"BREVO_API_KEY": "k"}, "not configured: MAIL_FROM_EMAIL missing")])
++def test_brevo_not_configured_states(monkeypatch, env_vars, expected):
++    for k in ("BREVO_API_KEY", "MAIL_FROM_EMAIL", "SMTP_HOST"): monkeypatch.delenv(k, raising=False)
++    for k, v in env_vars.items(): monkeypatch.setenv(k, v)
++    assert mailer.send_alert("x@x.com", "s", "t") == expected
+diff --git a/ui.py b/ui.py
+index 29347f5..fd0013f 100644
+--- a/ui.py
++++ b/ui.py
+@@ -51,8 +51,14 @@ def when(d): return d.strftime("%d %b %Y %H:%M") if d else ""
+ def pill(v): return ("pill", v.replace("_", " ").capitalize(), {"non_compliant": "bad", "compliant": "ok", "High": "high", "Critical": "critical", "Medium": "medium", "Resolved": "ok", "Closed": "ok"}.get(v, ""))
+ def report_rows(items): return [[(a.filename, url_for("report", i=a.id)), a.site.name, when(a.created), str(a.total), str(a.compliant), str(a.non_compliant), str(a.uncertain), ("PDF", f"/reports/{a.id}.pdf")] for a in items]
+ REPORT_COLS = ["File", "Site", "Date (UTC)", "People", "Compliant", "Non-compliant", "Uncertain", ""]
+-INC_COLS = ["Incident", "Site", "Severity", "Status", "Detected (UTC)", "Source", ""]
+-def incident_rows(items): return [[f"#{i.id} {i.title}", i.analysis.site.name, pill(i.severity), pill(i.status), when(i.analysis.created), i.analysis.filename, ("Review", url_for("report", i=i.analysis_id))] for i in items]
++INC_COLS = ["Incident", "Site", "Severity", "Status", "Assigned to", "Detected (UTC)", "Source", ""]
++def incident_rows(items):
++    from incidents import IncidentInfo
++    rows = []
++    for i in items:
++        info = db.session.get(IncidentInfo, i.id); who = db.session.get(User, info.assignee_id) if info and info.assignee_id else None
++        rows.append([f"#{i.id} {i.title}", i.analysis.site.name, pill(i.severity), pill(i.status), who.email if who else "Unassigned", when(i.analysis.created), i.analysis.filename, ("Review", url_for("incidents.detail", i=i.id))])
++    return rows
+ 
+ def dashboard():
+     items, inc, role = analyses().order_by(Analysis.id.desc()).all(), incidents_q().order_by(Incident.id.desc()).all(), current_user.role
+@@ -125,8 +131,10 @@ def reports():
+ @login_required
+ def notifications():
+     read = {r.notification_id for r in NotificationRead.query.all()}
+-    rows = [[n.message, when(n.created), ("Read" if n.id in read else ("pill", "New", "warn")), n.email_status or ""] for n in Notification.query.filter_by(user_id=current_user.id).order_by(Notification.id.desc()).limit(100)]
+-    return page("Notifications", ["Message", "Time (UTC)", "State", "Email"], rows, mark=True, note='The Email column shows what the mail server reported, for example "accepted by mail server", not confirmed delivery.', empty="No notifications.")
++    from incidents import NotificationMeta
++    meta = {m.notification_id: m.incident_id for m in NotificationMeta.query.all()}
++    rows = [[n.message, when(n.created), ("Read" if n.id in read else ("pill", "New", "warn")), n.email_status or "", ("Open incident", url_for("incidents.detail", i=meta[n.id])) if n.id in meta else ""] for n in Notification.query.filter_by(user_id=current_user.id).order_by(Notification.id.desc()).limit(100)]
++    return page("Notifications", ["Message", "Time (UTC)", "State", "Email", ""], rows, mark=True, note='The Email column shows what the mail server reported, for example "accepted by mail server", not confirmed delivery.', empty="No notifications.")
+ 
+ @bp.post("/notifications/read")
+ @login_required
+@@ -138,9 +146,17 @@ def mark_read():
+ @bp.route("/users")
+ @roles("admin")
+ def users():
+-    rows = [[u.email, u.role.capitalize(), (db.session.get(Site, u.site_id).name if u.site_id and db.session.get(Site, u.site_id) else "All sites" if u.role != "client" else "")] for u in User.query.filter_by(org=current_user.org)]
++    from app import SiteStaff
++    def sites_of(u):
++        if u.role == "client": return db.session.get(Site, u.site_id).name if u.site_id and db.session.get(Site, u.site_id) else ""
++        names = [db.session.get(Site, s.site_id).name for s in SiteStaff.query.filter_by(user_id=u.id) if db.session.get(Site, s.site_id)]
++        return ", ".join(names) if names else "All sites"
++    rows = [[u.email, u.role.capitalize(), sites_of(u)] for u in User.query.filter_by(org=current_user.org)]
++    staff = [(u.id, f"{u.email} ({u.role})") for u in User.query.filter(User.org == current_user.org, User.role.in_(("manager", "safety")))]
+     add = {"action": "/users", "button": "Add user", "fields": [{"name": "email", "label": "Email", "type": "email"}, {"name": "password", "label": "Temporary password", "type": "password"}, {"name": "role", "options": [(r, r.capitalize()) for r in ROLES]}, {"name": "site_id", "options": [(s.id, "Site (clients): " + s.name) for s in my_sites()]}]}
+-    return page("User Management", ["Email", "Role", "Site"], rows, add=add, note="Clients see only the site chosen here. Disabling users and password reset are not available yet.")
++    adds = [{"action": "/users/assign", "button": "Assign staff to site", "fields": [{"name": "user_id", "options": staff}, {"name": "site_id", "options": [(s.id, s.name) for s in my_sites()]}]},
++            {"action": "/users/unassign", "button": "Give access to all sites", "fields": [{"name": "user_id", "options": staff}]}] if staff else None
++    return page("User Management", ["Email", "Role", "Site"], rows, add=add, adds=adds, note="Managers and safety officers with no site assignment see every site; assigned staff see and are alerted for only their sites. Clients see only the site chosen here. Disabling users and password reset are not available yet.")
+ 
+ @bp.route("/settings")
+ @login_required
+@@ -173,7 +189,7 @@ def search():
+         like = f"%{q}%"
+         rows += [["Site", (s.name, url_for("ui.reports", site=s.id))] for s in my_sites().filter(Site.name.ilike(like)).limit(10)]
+         rows += [["Report", (a.filename, url_for("report", i=a.id))] for a in analyses().filter(Analysis.filename.ilike(like)).limit(10)]
+-        rows += [["Incident", (i.title, url_for("report", i=i.analysis_id))] for i in incidents_q().filter(Incident.title.ilike(like)).limit(10)]
++        rows += [["Incident", (i.title, url_for("incidents.detail", i=i.id))] for i in incidents_q().filter(Incident.title.ilike(like)).limit(10)]
+     return page("Search", ["Type", "Result"], rows, empty="No results." if q else "Type something in the search box.")
+ 
+ def camera_url_error(url):
+@@ -221,3 +237,4 @@ def test_camera(i):
+ app.register_blueprint(bp)
+ 
+ import workers  # noqa: E402,F401  registers the worker pages
++import incidents  # noqa: E402,F401  registers the incident pages

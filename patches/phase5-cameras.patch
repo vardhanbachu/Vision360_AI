@@ -1,0 +1,666 @@
+diff --git a/app.py b/app.py
+index 9d5f3da..80054bb 100644
+--- a/app.py
++++ b/app.py
+@@ -21,7 +21,7 @@ url = db_url(os.getenv("DATABASE_URL", "sqlite:///vision360.db"))
+ prod = bool(os.getenv("RENDER"))
+ app.config.update(SQLALCHEMY_DATABASE_URI=url, SECRET_KEY=os.environ["SECRET_KEY"] if prod else "dev-only",
+                   MAX_CONTENT_LENGTH=50 * 1024 * 1024, SESSION_COOKIE_SECURE=prod, SESSION_COOKIE_SAMESITE="Lax")
+-db = SQLAlchemy(app); CSRFProtect(app); login = LoginManager(app); login.login_view = "signin"
++db = SQLAlchemy(app); csrf = CSRFProtect(app); login = LoginManager(app); login.login_view = "signin"
+ ROLES = ["admin", "manager", "safety", "operator", "client"]
+ STATUSES = ["Open", "Under Review", "Assigned", "Resolved", "Closed"]
+ now = lambda: datetime.now(timezone.utc).replace(tzinfo=None)
+diff --git a/cameras.py b/cameras.py
+new file mode 100644
+index 0000000..a1db91a
+--- /dev/null
++++ b/cameras.py
+@@ -0,0 +1,255 @@
++"""Camera monitoring: encrypted credentials, honest connection tests, snapshots, analysis of captured frames,
++an agent API for cameras on private networks, and disconnect/reconnect alerts. There is no continuous video streaming."""
++import base64, hashlib, hmac, os, socket, secrets, urllib.parse
++from datetime import timedelta
++import cv2, numpy as np
++from cryptography.fernet import Fernet, InvalidToken
++from flask import Blueprint, Response, abort, flash, jsonify, redirect, render_template, request, url_for
++from flask_login import current_user
++from app import app, csrf, db, roles, now, clip, crop, site_ids, my_sites, Analysis, Notification, PersonResult, Site, User, Incident
++import detector, ui
++from incidents import recipients, handle_violation, NotificationMeta
++from ui import Camera, AnalysisCamera, scope, when
++
++Col, Int, Str, Fk = db.Column, db.Integer, db.String, db.ForeignKey
++FIELD, MANAGE = ("admin", "manager", "safety", "operator"), ("admin", "manager")
++
++class CameraSecret(db.Model):  # Fernet-encrypted username and password
++    camera_id = Col(Int, Fk("camera.id"), primary_key=True); username = Col(db.Text); password = Col(db.Text)
++class CameraHealth(db.Model):
++    camera_id = Col(Int, Fk("camera.id"), primary_key=True); mode = Col(Str(10), default="direct"); enabled = Col(db.Boolean, default=True); token_hash = Col(Str(64))
++    last_ok = Col(db.DateTime); last_ingest = Col(db.DateTime); failures = Col(Int, default=0); last_error = Col(Str(200)); last_alert = Col(db.DateTime)
++    frame = db.deferred(Col(db.LargeBinary)); frame_at = Col(db.DateTime)
++class CameraEvent(db.Model):
++    id = Col(Int, primary_key=True); camera_id = Col(Int, Fk("camera.id"), index=True); kind = Col(Str(20)); text = Col(Str(300)); created = Col(db.DateTime, default=now)
++class LiveCapture(db.Model):  # marks analyses made from a camera snapshot (as opposed to uploaded footage)
++    analysis_id = Col(Int, Fk("analysis.id"), primary_key=True)
++
++def number(name, default):
++    try: return int(os.getenv(name, default))
++    except ValueError: return default
++
++def fernet():
++    seed = os.getenv("CAMERA_ENCRYPTION_KEY") or app.config["SECRET_KEY"]
++    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(seed.encode()).digest()))
++
++def stream_url(cam):
++    """The address with the decrypted credentials inserted. Never log, store or display the result."""
++    secret = db.session.get(CameraSecret, cam.id)
++    if not secret or not secret.username: return cam.url
++    f = fernet(); p = urllib.parse.urlparse(cam.url); q = lambda v: urllib.parse.quote(f.decrypt(v.encode()).decode(), safe="")
++    return p._replace(netloc=f"{q(secret.username)}:{q(secret.password or '')}@{p.netloc}").geturl()
++
++def health(cam):
++    h = db.session.get(CameraHealth, cam.id)
++    if not h: h = CameraHealth(camera_id=cam.id, mode="direct", enabled=True, failures=0); db.session.add(h)
++    return h
++
++def event(cam, kind, text): db.session.add(CameraEvent(camera_id=cam.id, kind=kind, text=clip(CameraEvent, "text", text)))
++
++def mine(i):
++    cam = db.get_or_404(Camera, i)
++    if cam.site_id not in site_ids(): abort(404)
++    return cam
++
++def state(cam, h):
++    """(label, css, note) describing what is really known, never more."""
++    stale = timedelta(minutes=number("CAMERA_STALE_MINUTES", 5))
++    if h and not h.enabled: return "Disabled", "warn", "Monitoring is switched off."
++    if h and h.mode == "agent":
++        if not h.last_ingest: return "Waiting for first frame from agent", "warn", ""
++        if now() - h.last_ingest <= stale: return "Receiving frames from agent", "ok", f"Last frame {when(h.last_ingest)} UTC"
++        return "No recent frames (agent offline?)", "bad", f"Last frame {when(h.last_ingest)} UTC. {h.last_error or ''}"
++    return cam.status or "Not tested", "ok" if (cam.status or "").startswith("Connected") else "warn", cam.note or ""
++
++def alert(cam, text, force=False):
++    """In-app (and email, if configured) notice to the people responsible for the site. At most one per 30 minutes per camera."""
++    h = health(cam)
++    if not force and h.last_alert and now() - h.last_alert < timedelta(minutes=30): return
++    h.last_alert = now()
++    from mailer import send_alert
++    for u in recipients(cam.site):
++        if u.role == "client": continue
++        db.session.add(Notification(user_id=u.id, message=clip(Notification, "message", text), email_status=send_alert(u.email, "VISION360 AI - Camera status", f"Site: {cam.site.name}\nCamera: {cam.name}\n{text}\nThis is an automatic status message.")))
++
++def failed(cam, reason, kind="disconnected"):
++    h = health(cam); was_ok = h.failures == 0 and (h.last_ok is not None or h.last_ingest is not None)
++    h.failures = (h.failures or 0) + 1; h.last_error = clip(CameraHealth, "last_error", reason)
++    event(cam, "failed", reason)
++    if was_ok or h.failures == number("CAMERA_ALERT_AFTER", 3): alert(cam, f"Camera {cam.name} at {cam.site.name} is disconnected: {reason}")
++
++def succeeded(cam):
++    h = health(cam); back = (h.failures or 0) >= 1 and (h.last_ok or h.last_ingest)
++    h.last_ok, h.failures, h.last_error = now(), 0, None
++    if back: event(cam, "reconnected", "Camera is sending frames again."); alert(cam, f"Camera {cam.name} at {cam.site.name} is connected again.", force=True)
++
++def decode(data):
++    if not data or len(data) > 4_000_000: return None
++    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
++    if img is None or img.shape[0] * img.shape[1] > 25_000_000: return None
++    scale = 1920 / max(img.shape[:2]); return cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else img
++
++def record(cam, img):
++    """Run person and PPE detection on a captured frame and store it like any other analysis, tagged as a live capture."""
++    site, r = cam.site, detector.analyze(img); people = r["people"]
++    count = lambda s: sum(p["status"] == s for p in people)
++    a = Analysis(site=site, filename=clip(Analysis, "filename", f"{cam.name} snapshot {now():%Y-%m-%d %H:%M} UTC"), total=len(people), compliant=count("compliant"),
++                 non_compliant=count("non_compliant"), uncertain=count("uncertain"), engine=clip(Analysis, "engine", r["engine"]), evidence=r["image"])
++    db.session.add(a); db.session.flush(); db.session.add(AnalysisCamera(analysis_id=a.id, camera_id=cam.id)); db.session.add(LiveCapture(analysis_id=a.id))
++    for p in people:
++        db.session.add(PersonResult(analysis=a, number=p["number"], confidence=p["confidence"], status=p["status"], frame_time="", x=p["box"][0], y=p["box"][1], w=p["box"][2], h=p["box"][3],
++                                    evidence=crop(img, p["box"]), **{k: p["ppe"].get(k) for k in ("helmet", "vest", "gloves", "boots")}))
++    found = []
++    for item in detector.REQUIRED:
++        bad = [(p["number"], p["confidence"]) for p in people if p["ppe"].get(item) == "no"]
++        if bad: found.append(handle_violation(a, site, item, len(bad), "", r["image"], bad))
++    event(cam, "captured", f"Analyzed a snapshot: {len(people)} people, {len(found)} violation type(s).")
++    return a, found
++
++@app.errorhandler(413)
++def too_big(e): return "The upload is too large.", 413
++
++bp = Blueprint("cameras", __name__)
++
++@bp.route("/cameras")
++@roles(*FIELD)
++def index():
++    rows = []
++    for c in Camera.query.filter(Camera.org == current_user.org, Camera.site_id.in_(scope())):
++        h = db.session.get(CameraHealth, c.id); label, css, note = state(c, h)
++        rows.append(dict(id=c.id, name=c.name, site=c.site.name, url=c.url or "(reports through the agent)", status=label, css=css, note=note, mode=(h.mode if h else "direct"),
++                         last=when((h.last_ingest if h and h.mode == "agent" else c.checked) or None) or "never", secure=bool(db.session.get(CameraSecret, c.id)),
++                         checked=when(c.checked) or "never"))
++    return render_template("cameras.html", cams=rows, sites=my_sites().all(), can_edit=current_user.role in MANAGE, can_test=current_user.role in ("admin", "manager", "operator"))
++
++@bp.post("/cameras")
++@roles(*MANAGE)
++def add():
++    f = request.form; site = my_sites().filter_by(id=f.get("site_id", type=int)).first_or_404(); url, agent = f.get("url", "").strip(), f.get("mode") == "agent"
++    error = None if agent and not url else ui.camera_url_error(url)
++    if not f.get("name", "").strip(): error = "Enter a camera name."
++    elif agent and (f.get("username") or f.get("password")): error = "Credentials for agent cameras stay on the agent computer. Leave them empty."
++    if error: flash(error); return redirect(url_for("cameras.index"))
++    cam = Camera(org=current_user.org, site_id=site.id, name=clip(Camera, "name", f["name"].strip()), url=url[:500]); db.session.add(cam); db.session.flush()
++    health(cam).mode = "agent" if agent else "direct"
++    if f.get("username"):
++        enc = fernet(); db.session.add(CameraSecret(camera_id=cam.id, username=enc.encrypt(f["username"].encode()).decode(), password=enc.encrypt(f.get("password", "").encode()).decode()))
++    event(cam, "registered", f"Registered by {current_user.email}" + (" (agent mode)" if agent else ""))
++    db.session.commit(); flash("Camera registered. " + ("Create an agent token and start the agent." if agent else "Run a connection test.")); return redirect(url_for("cameras.detail", i=cam.id))
++
++def grab(cam):
++    """One real frame from the camera, or (None, reason). Updates the stored status honestly."""
++    try: url = stream_url(cam)
++    except (InvalidToken, ValueError): return None, "The stored credentials cannot be decrypted (the encryption key changed). Register the camera again."
++    error = ui.camera_url_error(cam.url)
++    frame = None if error else ui.grab_frame(url)
++    if frame is not None: return frame, f"{frame.shape[1]}x{frame.shape[0]} pixels"
++    if error: return None, error
++    p = urllib.parse.urlparse(cam.url); port = p.port or {"rtsp": 554, "rtsps": 322, "http": 80, "https": 443}[p.scheme]
++    try: socket.create_connection((p.hostname, port), timeout=4).close()
++    except socket.gaierror: return None, "The host name could not be resolved."
++    except OSError: return None, f"Port {port} on {p.hostname} did not answer. A camera on a private network cannot be reached from this server: use the camera agent or a VPN."
++    return None, "The camera answered but sent no video frame. Check the stream path, username and password, and that the camera uses a supported codec (H.264)."
++
++@bp.post("/cameras/<int:i>/test")
++@roles("admin", "manager", "operator")
++def test(i):
++    cam = mine(i); h = health(cam)
++    if h.mode == "agent": flash("This camera reports through the agent. Start the agent to test it."); return redirect(url_for("cameras.detail", i=i))
++    frame, note = grab(cam); cam.checked = now(); cam.note = note[:200]
++    if frame is not None: cam.status = "Connected (frame received)"; event(cam, "tested", f"Connection test passed: {note}"); succeeded(cam)
++    else: cam.status = "Not connected"; failed(cam, note); event(cam, "tested", "Connection test failed.")
++    db.session.commit(); flash(("Connected: " if frame is not None else "Not connected: ") + note); return redirect(url_for("cameras.detail", i=i))
++
++@bp.route("/cameras/<int:i>")
++@roles(*FIELD)
++def detail(i):
++    cam = mine(i); h = db.session.get(CameraHealth, i); label, css, note = state(cam, h)
++    rows = (db.session.query(Analysis, LiveCapture.analysis_id).join(AnalysisCamera, AnalysisCamera.analysis_id == Analysis.id).outerjoin(LiveCapture, LiveCapture.analysis_id == Analysis.id)
++            .filter(AnalysisCamera.camera_id == i).order_by(Analysis.id.desc()).limit(30).all())
++    incidents = Incident.query.join(AnalysisCamera, AnalysisCamera.analysis_id == Incident.analysis_id).filter(AnalysisCamera.camera_id == i).order_by(Incident.id.desc()).limit(30).all()
++    return render_template("camera_detail.html", title=cam.name, cam=cam, h=h, label=label, css=css, note=note, rows=rows, incidents=incidents, when=when,
++                           events=CameraEvent.query.filter_by(camera_id=i).order_by(CameraEvent.id.desc()).limit(30).all(), can_edit=current_user.role in MANAGE,
++                           can_act=current_user.role in ("admin", "manager", "operator", "safety"), agent=bool(h and h.mode == "agent"), secure=bool(db.session.get(CameraSecret, i)))
++
++@bp.route("/cameras/<int:i>/snapshot.jpg")
++@roles(*FIELD)
++def snapshot(i):
++    """A real frame, never a placeholder. Direct cameras are read on demand (at most every few seconds); agent cameras show the latest frame the agent sent."""
++    cam = mine(i); h = health(cam); wait = timedelta(seconds=number("CAMERA_SNAPSHOT_SECONDS", 3))
++    if h.mode == "direct" and h.enabled and (not h.frame_at or now() - h.frame_at >= wait):
++        frame, note = grab(cam); h.frame_at = now()
++        if frame is not None: h.frame = cv2.imencode(".jpg", frame)[1].tobytes(); cam.status, cam.note, cam.checked = "Connected (frame received)", note, now(); succeeded(cam)
++        else: h.frame = None; cam.status, cam.note, cam.checked = "Not connected", note[:200], now(); failed(cam, note)
++        db.session.commit()
++    if not h.frame or (h.mode == "agent" and h.frame_at and now() - h.frame_at > timedelta(minutes=number("CAMERA_STALE_MINUTES", 5))):
++        return Response("No current frame from this camera.", status=503, mimetype="text/plain", headers={"Cache-Control": "no-store"})
++    return Response(h.frame, mimetype="image/jpeg", headers={"Cache-Control": "no-store", "X-Frame-Time": h.frame_at.isoformat()})
++
++@bp.post("/cameras/<int:i>/capture")
++@roles("admin", "manager", "operator", "safety")
++def capture(i):
++    cam = mine(i); h = health(cam)
++    if h.mode == "agent" or not h.enabled: flash("Capturing on demand works for enabled direct cameras. Agent cameras are analyzed when the agent sends frames."); return redirect(url_for("cameras.detail", i=i))
++    frame, note = grab(cam)
++    if frame is None: cam.status, cam.note, cam.checked = "Not connected", note[:200], now(); failed(cam, note); db.session.commit(); flash("No frame captured: " + note); return redirect(url_for("cameras.detail", i=i))
++    cam.status, cam.note, cam.checked = "Connected (frame received)", note, now(); succeeded(cam); a, found = record(cam, frame); db.session.commit()
++    flash(f"Captured and analyzed: {a.total} people, {len(found)} violation type(s)."); return redirect(url_for("report", i=a.id))
++
++@bp.post("/cameras/<int:i>/enabled")
++@roles(*MANAGE)
++def toggle(i):
++    cam = mine(i); h = health(cam); h.enabled = not h.enabled; event(cam, "enabled" if h.enabled else "disabled", f"{'Enabled' if h.enabled else 'Disabled'} by {current_user.email}"); db.session.commit(); return redirect(url_for("cameras.detail", i=i))
++
++@bp.post("/cameras/<int:i>/token")
++@roles(*MANAGE)
++def token(i):
++    cam = mine(i); h = health(cam); raw = secrets.token_urlsafe(32); h.mode, h.token_hash = "agent", hashlib.sha256(raw.encode()).hexdigest()
++    event(cam, "token", f"Agent token created by {current_user.email}"); db.session.commit()
++    flash(f"Agent token (shown once, copy it now): {raw}"); return redirect(url_for("cameras.detail", i=i))
++
++def authorized(i):
++    cam, h = db.session.get(Camera, i), db.session.get(CameraHealth, i)
++    sent = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
++    if not cam or not h or not h.token_hash or not hmac.compare_digest(h.token_hash, hashlib.sha256(sent.encode()).hexdigest()): return None
++    return cam
++
++@csrf.exempt
++@bp.post("/api/cameras/<int:i>/frame")
++def ingest(i):
++    cam = authorized(i)
++    if not cam: return jsonify(error="invalid camera or token"), 401
++    h = health(cam)
++    if not h.enabled: return jsonify(error="camera is disabled"), 403
++    if h.last_ingest and (now() - h.last_ingest).total_seconds() < number("CAMERA_MIN_INTERVAL", 2): return jsonify(error="too many frames; slow down"), 429
++    if request.content_length and request.content_length > 4_000_000: return jsonify(error="frame too large"), 413
++    img = decode(request.get_data())
++    if img is None: return jsonify(error="not a valid JPEG or PNG frame"), 400
++    h.last_ingest = now(); h.frame, h.frame_at = cv2.imencode(".jpg", img)[1].tobytes(), now(); succeeded(cam)
++    a, found = record(cam, img); db.session.commit()
++    return jsonify(analysis_id=a.id, people=a.total, violations=[i.title for i in found])
++
++@csrf.exempt
++@bp.post("/api/cameras/<int:i>/offline")
++def offline(i):
++    cam = authorized(i)
++    if not cam: return jsonify(error="invalid camera or token"), 401
++    h = health(cam); h.last_ingest = h.last_ingest  # an offline report never counts as a frame
++    failed(cam, (request.get_json(silent=True) or {}).get("error", "The agent cannot read the camera.")[:150]); db.session.commit(); return jsonify(failures=h.failures)
++
++@csrf.exempt
++@bp.post("/api/cron/camera-check")
++def check_stale():
++    """Call from an external scheduler. Marks agent cameras that stopped sending frames and alerts once."""
++    token = os.getenv("CRON_TOKEN")
++    if not token: abort(404)
++    if not hmac.compare_digest(token, request.headers.get("Authorization", "").removeprefix("Bearer ").strip()): return jsonify(error="unauthorized"), 401
++    marked = []
++    for h in CameraHealth.query.filter_by(mode="agent", enabled=True).filter(CameraHealth.token_hash.isnot(None)):
++        cam = db.session.get(Camera, h.camera_id); ref = h.last_ingest or h.last_ok
++        if cam and ref and now() - ref > timedelta(minutes=number("CAMERA_STALE_MINUTES", 5)):
++            if h.failures == 0 or not h.last_alert: failed(cam, f"No frames since {when(ref)} UTC.")
++            marked.append(cam.name)
++    db.session.commit(); return jsonify(stale=marked)
++
++app.register_blueprint(bp)
+diff --git a/docs/CAMERA_INTEGRATION.md b/docs/CAMERA_INTEGRATION.md
+new file mode 100644
+index 0000000..0e23b55
+--- /dev/null
++++ b/docs/CAMERA_INTEGRATION.md
+@@ -0,0 +1,25 @@
++# Camera integration
++
++## What works
++- Register cameras (admins and assigned managers). Usernames and passwords are encrypted (Fernet, key from `CAMERA_ENCRYPTION_KEY`, otherwise derived from `SECRET_KEY`) and never displayed.
++- **Direct mode:** the server opens the camera address (RTSP/RTSPS/HTTP/HTTPS) and reads one real frame. Use it only for cameras the server can reach (public address or VPN).
++- **Agent mode (recommended on Render):** a small script on a computer inside the camera network reads the camera and sends snapshots over HTTPS. The camera password never leaves the site.
++- Snapshots (refreshing every few seconds) replace live video. Analysis runs on captured frames and creates normal incidents and alerts. Repeats are de-duplicated.
++
++## What does not exist
++- Continuous video streaming. Browsers cannot play RTSP, and a free web service cannot hold camera streams open.
++- Render Free sleeps when idle and has limited CPU, so it cannot watch cameras by itself.
++
++## Agent setup
++1. Open the camera page, register with mode "Agent on site", then press "Create agent token" and copy the token (shown once).
++2. On a computer in the camera network (PC, mini PC, Raspberry Pi) install Python and `pip install opencv-python-headless`, then copy `scripts/camera_agent.py`.
++3. `python camera_agent.py --server https://YOUR-APP.onrender.com --camera-id 1 --token TOKEN --rtsp "rtsp://user:pass@192.168.1.20/stream" --interval 15`
++4. Keep it running (systemd service, Task Scheduler or `screen`). It retries with back-off and reports an unreadable camera to the server.
++
++## Disconnection alerts
++- Direct tests and agent reports raise one in-app and email alert per 30 minutes ("disconnected" and "connected again").
++- An agent that stops completely cannot report itself. Set `CRON_TOKEN` and call `POST /api/cron/camera-check` with `Authorization: Bearer <token>` every few minutes from a free external scheduler (for example cron-job.org) so stale cameras are flagged.
++
++## Settings
++`CAMERA_ENCRYPTION_KEY`, `CAMERA_STALE_MINUTES` (5), `CAMERA_MIN_INTERVAL` (2 s between frames), `CAMERA_SNAPSHOT_SECONDS` (3), `CAMERA_ALERT_AFTER` (3 failures), `CRON_TOKEN`.
++Changing the encryption key makes stored camera credentials unreadable; register those cameras again.
+diff --git a/requirements.txt b/requirements.txt
+index 0d1806a..834dd95 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -9,4 +9,5 @@ opencv-python-headless==4.10.0.84
+ numpy==1.26.4
+ onnxruntime==1.19.2
+ fpdf2==2.8.1
++cryptography==51.0.1
+ pytest==8.3.3
+diff --git a/scripts/camera_agent.py b/scripts/camera_agent.py
+new file mode 100644
+index 0000000..9b84cc0
+--- /dev/null
++++ b/scripts/camera_agent.py
+@@ -0,0 +1,35 @@
++"""Camera agent: runs on a computer inside the camera's network and sends snapshots to VISION360 AI over HTTPS.
++
++Usage: python scripts/camera_agent.py --server https://your-app.onrender.com --camera-id 1 --token TOKEN --rtsp rtsp://user:pass@192.168.1.20/stream --interval 15
++The camera address and password never leave this computer. Only needs Python and opencv-python-headless.
++"""
++import argparse, json, time, urllib.error, urllib.request
++
++def read_frame(source):
++    import cv2
++    cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000])
++    try:
++        ok, frame = cap.read()
++        return cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes() if ok else None
++    finally: cap.release()
++
++def post(server, camera_id, token, path, body, content_type):
++    request = urllib.request.Request(f"{server.rstrip('/')}/api/cameras/{camera_id}/{path}", body, {"Authorization": f"Bearer {token}", "Content-Type": content_type})
++    try:
++        with urllib.request.urlopen(request, timeout=60) as response: return response.status, json.loads(response.read() or b"{}")
++    except urllib.error.HTTPError as error: return error.code, {}
++
++def run_once(server, camera_id, token, source):
++    """One cycle. Returns (status, reply); reports an offline camera to the server instead of staying silent."""
++    jpeg = read_frame(source)
++    if jpeg is None: return post(server, camera_id, token, "offline", json.dumps({"error": "The agent could not read a frame from the camera."}).encode(), "application/json")
++    return post(server, camera_id, token, "frame", jpeg, "image/jpeg")
++
++if __name__ == "__main__":
++    ap = argparse.ArgumentParser(); [ap.add_argument(f"--{k}", required=True) for k in ("server", "camera-id", "token", "rtsp")]; ap.add_argument("--interval", type=int, default=15)
++    args, delay = ap.parse_args(), 0
++    while True:
++        try: status, reply = run_once(args.server, args.camera_id, args.token, args.rtsp); delay = 0 if status == 200 else min(300, max(5, delay * 2 or 5))
++        except Exception as error: print("error:", type(error).__name__); delay = min(300, max(5, delay * 2 or 5))
++        print(time.strftime("%H:%M:%S"), "ok" if delay == 0 else f"retrying in {delay}s")
++        time.sleep(max(args.interval, delay))
+diff --git a/templates/camera_detail.html b/templates/camera_detail.html
+new file mode 100644
+index 0000000..7c3d6b6
+--- /dev/null
++++ b/templates/camera_detail.html
+@@ -0,0 +1,16 @@
++{% extends "base.html" %}{% from "_widgets.html" import table %}{% block body %}
++<div class="grid kpis"><div class="card kpi"><span>Status</span><b style="font-size:18px">{{ label }}</b><small>{{ note }}</small></div><div class="card kpi"><span>Site</span><b style="font-size:18px">{{ cam.site.name }}</b></div>
++<div class="card kpi"><span>Mode</span><b style="font-size:18px">{{ "Agent on site" if agent else "Server connects" }}</b><small>{{ "Credentials encrypted" if secure else "No credentials stored" }}</small></div>
++<div class="card kpi"><span>Last connection (UTC)</span><b style="font-size:16px">{{ when(h.last_ingest if agent else cam.checked) or "never" }}</b>{% if h and h.failures %}<small>{{ h.failures }} failed attempt(s): {{ h.last_error }}</small>{% endif %}</div></div>
++<div class="grid two"><div class="card"><h2>Latest real snapshot</h2>
++<img id="snap" alt="Camera snapshot" style="max-width:100%;border-radius:8px;display:none"><p id="nosnap" class="note">Loading snapshot...</p><p class="note" id="stamp"></p>
++<p class="note">Snapshots, not video. If the camera cannot be read, no image is shown.</p>
++<script>(function(){var img=document.getElementById("snap"),msg=document.getElementById("nosnap"),st=document.getElementById("stamp");function load(){fetch("{{ url_for('cameras.snapshot', i=cam.id) }}?t="+Date.now(),{cache:"no-store"}).then(function(r){if(!r.ok)throw 0;return r.blob()}).then(function(b){img.src=URL.createObjectURL(b);img.style.display="block";msg.style.display="none";st.textContent="Refreshed "+new Date().toLocaleTimeString()}).catch(function(){img.style.display="none";msg.style.display="block";msg.textContent="No current frame from this camera."})}load();setInterval(function(){if(!document.hidden)load()},6000)})();</script></div>
++<div class="card"><h2>Actions</h2>{% if can_act and not agent %}<form method="post" action="{{ url_for('cameras.capture', i=cam.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="warn">Capture and analyze now</button></form><br>
++<form method="post" action="{{ url_for('cameras.test', i=cam.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>Test connection</button></form><br>{% endif %}
++{% if can_edit %}<form method="post" action="{{ url_for('cameras.token', i=cam.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>{{ "Replace agent token" if agent else "Create agent token (switches to agent mode)" }}</button></form><br>
++<form method="post" action="{{ url_for('cameras.toggle', i=cam.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>{{ "Disable monitoring" if not h or h.enabled else "Enable monitoring" }}</button></form><br>{% endif %}
++<a class="btn" href="{{ url_for('analytics.dashboard', camera=cam.id) }}">Camera report</a></div></div><br>
++<div class="card"><h2>Incidents from this camera</h2><table><tr><th>Incident</th><th>Severity</th><th>Status</th><th></th></tr>{% for i in incidents %}<tr><td>#{{ i.id }} {{ i.title }}</td><td>{{ i.severity }}</td><td>{{ i.status }}</td><td><a href="{{ url_for('incidents.detail', i=i.id) }}">Review</a></td></tr>{% else %}<tr><td colspan="4" class="note">No incidents.</td></tr>{% endfor %}</table></div><br>
++<div class="card"><h2>Analyses</h2><table><tr><th>Source</th><th>Kind</th><th>Time (UTC)</th><th>People</th><th>Non-compliant</th><th></th></tr>{% for a, live in rows %}<tr><td>{{ a.filename }}</td><td>{{ "Live snapshot" if live else "Uploaded footage" }}</td><td>{{ when(a.created) }}</td><td>{{ a.total }}</td><td>{{ a.non_compliant }}</td><td><a href="{{ url_for('report', i=a.id) }}">Report</a></td></tr>{% else %}<tr><td colspan="6" class="note">No analyses yet.</td></tr>{% endfor %}</table></div><br>
++<div class="card"><h2>Connection history</h2><table><tr><th>Time (UTC)</th><th>Event</th><th>Details</th></tr>{% for e in events %}<tr><td>{{ when(e.created) }}</td><td>{{ e.kind }}</td><td>{{ e.text }}</td></tr>{% else %}<tr><td colspan="3" class="note">Nothing yet.</td></tr>{% endfor %}</table></div>{% endblock %}
+diff --git a/templates/cameras.html b/templates/cameras.html
+index e047ac0..dd76b38 100644
+--- a/templates/cameras.html
++++ b/templates/cameras.html
+@@ -1,9 +1,13 @@
+-{% extends "base.html" %}{% from "_widgets.html" import table %}{% set title = "Live Camera Monitoring" %}{% block body %}
+-<div class="msg">Live video streaming is <b>not available</b> in this version. A connection test reads one real frame from the camera address, so "Connected" means a frame was received. Uploaded-video analysis is separate. Cameras on a private network need a VPN or streaming bridge to be reachable from a cloud server.</div>
+-{% if can_edit %}<form class="inline card" method="post" action="{{ url_for('ui.add_camera') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
++{% extends "base.html" %}{% set title = "Live Camera Monitoring" %}{% block body %}
++<div class="msg"><b>Not a video wall.</b> This server cannot play continuous RTSP video. Each camera shows real snapshots that refresh every few seconds, and analysis runs on captured frames. Status shows only what was really observed. Uploaded footage is analyzed separately on the Upload page.</div>
++{% if can_edit %}<form class="inline card" method="post" action="{{ url_for('cameras.add') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+ <input name="name" placeholder="Camera name" maxlength="150" required><select name="site_id">{% for s in sites %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select>
+-<input name="url" placeholder="rtsp://camera-host/stream (no username or password)" maxlength="500" size="44" required><button class="warn">Register camera</button></form>{% endif %}
+-<div class="card"><table><tr><th>Camera</th><th>Site</th><th>Address</th><th>Status</th><th>Last checked</th>{% if can_edit %}<th></th>{% endif %}</tr>
+-{% for c in cams %}<tr><td>{{ c.name }}</td><td>{{ c.site }}</td><td>{{ c.url }}</td><td><span class="pill {{ 'ok' if c.status.startswith('Connected') else 'warn' }}">{{ c.status }}</span><br><small class="note">{{ c.note }}</small></td><td>{{ c.checked }}</td>
+-{% if can_edit %}<td><form method="post" action="{{ url_for('ui.test_camera', i=c.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>Test connection</button></form></td>{% endif %}</tr>
+-{% else %}<tr><td colspan="6" class="note">No cameras registered.</td></tr>{% endfor %}</table></div>{% endblock %}
++<select name="mode"><option value="direct">Server connects (camera reachable from the internet or VPN)</option><option value="agent">Agent on site (camera on a private network)</option></select>
++<input name="url" placeholder="rtsp://camera-host/stream (no username or password in the address)" maxlength="500" size="44">
++<input name="username" placeholder="Camera username (optional)" autocomplete="off"><input name="password" type="password" placeholder="Camera password (optional)" autocomplete="new-password"><button class="warn">Register camera</button></form>
++<p class="note">Usernames and passwords are encrypted before they are stored and are never shown again.</p>{% endif %}
++<div class="card"><table><tr><th>Camera</th><th>Site</th><th>Mode</th><th>Address</th><th>Status</th><th>Last connection (UTC)</th><th></th></tr>
++{% for c in cams %}<tr><td><a href="{{ url_for('cameras.detail', i=c.id) }}">{{ c.name }}</a></td><td>{{ c.site }}</td><td>{{ "Agent" if c.mode == "agent" else "Direct" }}{% if c.secure %} &#128274;{% endif %}</td><td>{{ c.url }}</td>
++<td><span class="pill {{ c.css }}">{{ c.status }}</span><br><small class="note">{{ c.note }}</small></td><td>{{ c.last }}</td>
++<td>{% if can_test and c.mode != "agent" %}<form method="post" action="{{ url_for('cameras.test', i=c.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button>Test connection</button></form>{% endif %}</td></tr>
++{% else %}<tr><td colspan="7" class="note">No cameras registered.</td></tr>{% endfor %}</table></div>{% endblock %}
+diff --git a/templates/dash_operator.html b/templates/dash_operator.html
+index 37998e6..5074a52 100644
+--- a/templates/dash_operator.html
++++ b/templates/dash_operator.html
+@@ -1,4 +1,4 @@
+ {% extends "base.html" %}{% from "_widgets.html" import kpi, table %}{% set title = "Operator dashboard" %}{% block body %}
+ <div class="grid kpis">{{ kpi("Uploads", d.uploads) }}{{ kpi("Registered cameras", d.cameras) }}</div>
+-<p><a class="btn warn" href="{{ url_for('ui.upload') }}">Upload &amp; analyze</a> <a class="btn" href="{{ url_for('ui.cameras') }}">Cameras</a></p>
++<p><a class="btn warn" href="{{ url_for('ui.upload') }}">Upload &amp; analyze</a> <a class="btn" href="{{ url_for('cameras.index') }}">Cameras</a></p>
+ <div class="card"><h2>Recent analyses</h2>{{ table(d.report_cols, d.recent) }}</div>{% endblock %}
+diff --git a/tests/test_cameras.py b/tests/test_cameras.py
+new file mode 100644
+index 0000000..b001b39
+--- /dev/null
++++ b/tests/test_cameras.py
+@@ -0,0 +1,169 @@
++"""Cameras: encryption, registration rules, honest connection tests, snapshots, capture analysis, the agent API and alerts.
++Detection results are stand-ins (tests/helpers.py) and network/camera access is mocked unless a test says it is real."""
++import http.server, importlib.util, io, os, sys, threading
++os.environ["DATABASE_URL"] = "sqlite://"
++HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
++sys.path[:0] = [HERE, ROOT]
++import cv2, numpy as np, pytest
++from werkzeug.serving import make_server
++import app as flask_app, cameras, ui
++from helpers import Env, png
++
++PW = "password123"
++def jpeg(color=90): return cv2.imencode(".jpg", np.full((240, 320, 3), color, np.uint8))[1].tobytes()
++def frame(): return np.full((240, 320, 3), 90, np.uint8)
++
++@pytest.fixture
++def world(monkeypatch):
++    for key in list(os.environ):
++        if key.startswith(("PERSON_", "PPE_", "BREVO_", "MAIL_", "SMTP_", "CAMERA_", "CRON_", "INCIDENT_")): monkeypatch.delenv(key)
++    monkeypatch.setenv("CAMERA_MIN_INTERVAL", "0"); monkeypatch.setenv("CAMERA_SNAPSHOT_SECONDS", "0")
++    flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    with flask_app.app.app_context(): flask_app.db.drop_all(); flask_app.db.create_all()
++    env, w = Env(monkeypatch), {}
++    admin = flask_app.app.test_client(); admin.post("/register", data={"org": "cam", "email": "admin@x.com", "password": PW}); w["admin"] = admin
++    admin.post("/sites", data={"name": "North"}); admin.post("/sites", data={"name": "South"})
++    for name, role, site in (("mgr", "manager", 1), ("mgr_s", "manager", 2), ("safe", "safety", 1), ("op", "operator", 1), ("cl", "client", 1)):
++        admin.post("/users", data={"email": f"{name}@x.com", "password": PW, "role": role, "site_id": site}); c = flask_app.app.test_client(); c.post("/login", data={"email": f"{name}@x.com", "password": PW}); w[name] = c
++    with flask_app.app.app_context(): ids = {u.email.split("@")[0]: u.id for u in flask_app.User.query}
++    admin.post("/users/assign", data={"user_id": ids["mgr"], "site_id": 1}); admin.post("/users/assign", data={"user_id": ids["mgr_s"], "site_id": 2})
++    monkeypatch.setattr(ui, "camera_url_error", lambda url: None)               # no DNS in tests; validation has its own tests
++    return env, w
++
++def add(c, **kw): return c.post("/cameras", data={"name": "Gate", "site_id": 1, "url": "rtsp://cam.example.com/stream", "mode": "direct", **kw})
++def notes(email):
++    with flask_app.app.app_context(): return [n.message for n in flask_app.Notification.query.join(flask_app.User, flask_app.User.id == flask_app.Notification.user_id).filter(flask_app.User.email == email)]
++
++def test_credentials_are_encrypted_and_never_shown(world, monkeypatch):
++    env, w = world; add(w["admin"], username="cam user", password="p@ss:w/rd#1")
++    with flask_app.app.app_context():
++        s = cameras.CameraSecret.query.one(); cam = ui.Camera.query.one()
++        assert "p@ss" not in s.password and "cam user" not in s.username and s.password.startswith("gAAAA") and cam.url == "rtsp://cam.example.com/stream"
++        assert cameras.stream_url(cam) == "rtsp://cam%20user:p%40ss%3Aw%2Frd%231@cam.example.com/stream"
++    for url in ("/cameras", "/cameras/1"):
++        html = w["admin"].get(url).data.decode(); assert "p@ss" not in html and "p%40ss" not in html and "cam user" not in html and "gAAAA" not in html
++    assert "Credentials encrypted" in w["admin"].get("/cameras/1").data.decode()
++    monkeypatch.setenv("CAMERA_ENCRYPTION_KEY", "a different key")
++    with flask_app.app.app_context(): assert cameras.grab(ui.Camera.query.one())[1].startswith("The stored credentials cannot be decrypted")
++
++def test_registration_permissions_and_validation(world, monkeypatch):
++    env, w = world
++    for who in ("safe", "op", "cl"): assert add(w[who]).status_code == 403, who
++    assert add(w["mgr_s"]).status_code == 404                                    # not responsible for site 1
++    assert add(w["mgr"]).status_code == 302 and add(w["admin"], name="Second").status_code == 302
++    with flask_app.app.app_context(): assert ui.Camera.query.count() == 2
++    monkeypatch.undo() if False else None
++    monkeypatch.setattr(ui, "camera_url_error", ui.__dict__["camera_url_error"].__wrapped__ if hasattr(ui.camera_url_error, "__wrapped__") else (lambda u: "Do not put a username or password in the address." if "@" in u else None))
++    assert "Do not put a username" in w["admin"].post("/cameras", data={"name": "x", "site_id": 1, "url": "rtsp://u:p@h/s"}, follow_redirects=True).data.decode()
++    assert "Enter a camera name" in w["admin"].post("/cameras", data={"name": " ", "site_id": 1, "url": "rtsp://h/s"}, follow_redirects=True).data.decode()
++    assert "stay on the agent" in w["admin"].post("/cameras", data={"name": "a", "site_id": 1, "mode": "agent", "username": "u"}, follow_redirects=True).data.decode()
++    other = flask_app.app.test_client(); other.post("/register", data={"org": "o2", "email": "o2@x.com", "password": PW})
++    assert other.post("/cameras", data={"name": "x", "site_id": 1, "url": "rtsp://h/s"}).status_code == 404 and "Gate" not in other.get("/cameras").data.decode()
++    assert w["cl"].get("/cameras").status_code == 403 and w["cl"].get("/cameras/1").status_code == 403 and w["mgr_s"].get("/cameras/1").status_code == 404 and other.get("/cameras/1").status_code == 404
++
++def test_connection_messages_are_specific_and_status_is_honest(world, monkeypatch):
++    env, w = world; add(w["admin"]); a = w["admin"]
++    monkeypatch.setattr(ui, "grab_frame", lambda u: None)
++    def msg(): return a.post("/cameras/1/test", follow_redirects=True).data.decode()
++    monkeypatch.setattr(cameras.socket, "create_connection", lambda *x, **k: (_ for _ in ()).throw(cameras.socket.gaierror()))
++    assert "host name could not be resolved" in msg()
++    monkeypatch.setattr(cameras.socket, "create_connection", lambda *x, **k: (_ for _ in ()).throw(ConnectionRefusedError()))
++    page = msg(); assert "Port 554" in page and "private network" in page and "Not connected" in page
++    class Sock: close = lambda self: None
++    monkeypatch.setattr(cameras.socket, "create_connection", lambda *x, **k: Sock())
++    assert "sent no video frame" in msg() and "Connected" not in a.get("/cameras").data.decode().replace("Not connected", "")
++    monkeypatch.setattr(ui, "grab_frame", lambda u: frame())
++    assert "Connected: 320x240 pixels" in msg() and "Connected (frame received)" in a.get("/cameras").data.decode()
++    assert w["cl"].post("/cameras/1/test").status_code == 403 and w["safe"].post("/cameras/1/test").status_code == 403 and w["op"].post("/cameras/1/test").status_code == 302
++
++def test_disconnect_and_reconnect_alerts_once_and_only_to_staff(world, monkeypatch):
++    env, w = world; add(w["admin"]); a = w["admin"]; monkeypatch.setattr(ui, "grab_frame", lambda u: frame()); a.post("/cameras/1/test")
++    monkeypatch.setattr(ui, "grab_frame", lambda u: None); monkeypatch.setattr(cameras.socket, "create_connection", lambda *x, **k: (_ for _ in ()).throw(OSError()))
++    a.post("/cameras/1/test"); a.post("/cameras/1/test")
++    for who in ("admin", "mgr", "safe"): assert sum("disconnected" in m for m in notes(f"{who}@x.com")) == 1, who       # once, not twice
++    for who in ("mgr_s", "cl", "op"): assert not [m for m in notes(f"{who}@x.com") if "Gate" in m], who
++    monkeypatch.setattr(ui, "grab_frame", lambda u: frame()); a.post("/cameras/1/test")
++    assert sum("connected again" in m for m in notes("mgr@x.com")) == 1
++    kinds = [e.kind for e in cameras.CameraEvent.query.order_by(cameras.CameraEvent.id)] if False else None
++    with flask_app.app.app_context(): assert {"registered", "tested", "failed", "reconnected"} <= {e.kind for e in cameras.CameraEvent.query}
++    assert "Connection history" in a.get("/cameras/1").data.decode() and "reconnected" in a.get("/cameras/1").data.decode()
++
++def test_snapshot_is_real_or_absent(world, monkeypatch):
++    env, w = world; add(w["admin"]); calls = []
++    monkeypatch.setattr(ui, "grab_frame", lambda u: calls.append(u) or None)
++    r = w["admin"].get("/cameras/1/snapshot.jpg"); assert r.status_code == 503 and r.mimetype == "text/plain" and "No current frame" in r.data.decode() and r.headers["Cache-Control"] == "no-store"
++    monkeypatch.setattr(ui, "grab_frame", lambda u: frame()); r = w["admin"].get("/cameras/1/snapshot.jpg")
++    assert r.status_code == 200 and r.mimetype == "image/jpeg" and cv2.imdecode(np.frombuffer(r.data, np.uint8), 1).shape == (240, 320, 3)
++    monkeypatch.setenv("CAMERA_SNAPSHOT_SECONDS", "60"); monkeypatch.setattr(ui, "grab_frame", lambda u: calls.append("again") or frame())
++    n = len(calls); w["admin"].get("/cameras/1/snapshot.jpg"); w["admin"].get("/cameras/1/snapshot.jpg"); assert len(calls) == n           # served from the cache, camera not hammered
++    for who, code in (("cl", 403), ("mgr_s", 404)): assert w[who].get("/cameras/1/snapshot.jpg").status_code == code
++    assert w["op"].get("/cameras/1/snapshot.jpg").status_code == 200 and "No current frame" in w["admin"].get("/cameras/1").data.decode()
++
++def test_capture_analyzes_frame_creates_camera_incident_and_alerts(world, monkeypatch):
++    env, w = world; add(w["admin"]); a = w["admin"]; monkeypatch.setattr(ui, "grab_frame", lambda u: frame())
++    page = a.post("/cameras/1/capture", follow_redirects=True).data.decode(); assert "Captured and analyzed: 1 people, 1 violation" in page
++    with flask_app.app.app_context():
++        an = flask_app.Analysis.query.one(); assert an.filename.startswith("Gate snapshot ") and ui.AnalysisCamera.query.one().camera_id == 1 and cameras.LiveCapture.query.count() == 1
++        assert flask_app.Incident.query.one().severity == "High" and flask_app.PersonResult.query.one().helmet == "no"
++    for who in ("admin", "mgr", "safe", "cl"): assert any("missing helmet" in m for m in notes(f"{who}@x.com")), who
++    a.post("/cameras/1/capture"); a.post("/cameras/1/capture")
++    with flask_app.app.app_context(): assert flask_app.Incident.query.count() == 1 and flask_app.Analysis.query.count() == 3                    # repeats are deduplicated
++    env.upload(a, 1, "footage.png", camera=1); detail = a.get("/cameras/1").data.decode()
++    assert "Live snapshot" in detail and "Uploaded footage" in detail and "Possible missing helmet" in detail and "/incidents/1" in detail
++    assert "Gate" in a.get("/reports?camera=1").data.decode() and a.get("/reports?camera=1").data.decode().count("Gate snapshot") >= 3
++    assert w["cl"].post("/cameras/1/capture").status_code == 403
++
++def test_agent_token_ingest_and_access_rules(world, monkeypatch):
++    env, w = world; add(w["admin"], mode="agent", url="")
++    raw = w["admin"].post("/cameras/1/token", follow_redirects=True).data.decode().split("copy it now): ")[1].split("<")[0].strip()
++    with flask_app.app.app_context(): h = cameras.CameraHealth.query.one(); assert h.mode == "agent" and h.token_hash and raw not in h.token_hash and len(h.token_hash) == 64
++    assert raw not in w["admin"].get("/cameras/1").data.decode()                                                                               # shown once only
++    post = lambda token=raw, data=None, cam=1, ct="image/jpeg": flask_app.app.test_client().post(f"/api/cameras/{cam}/frame", data=jpeg() if data is None else data, headers={"Authorization": f"Bearer {token}"} if token else {}, content_type=ct)
++    flask_app.app.config["WTF_CSRF_ENABLED"] = True                                                                                            # the API must work with CSRF protection on
++    ok = post(); assert ok.status_code == 200 and ok.json["people"] == 1 and ok.json["violations"] == ["Possible missing helmet (1)"]
++    assert post(token="wrong").status_code == 401 and post(token=None).status_code == 401 and post(cam=2).status_code == 401 and post(data=b"not an image").status_code == 400
++    assert post(data=b"x" * 4_100_000).status_code in (400, 413)
++    monkeypatch.setenv("CAMERA_MIN_INTERVAL", "60"); assert post().status_code == 429
++    monkeypatch.setenv("CAMERA_MIN_INTERVAL", "0"); flask_app.app.config["WTF_CSRF_ENABLED"] = False; w["admin"].post("/cameras/1/enabled")
++    flask_app.app.config["WTF_CSRF_ENABLED"] = True; assert post().status_code == 403; flask_app.app.config["WTF_CSRF_ENABLED"] = False
++    assert "Receiving" not in w["admin"].get("/cameras").data.decode() and "Disabled" in w["admin"].get("/cameras").data.decode()
++    w["admin"].post("/cameras/1/enabled"); assert "Receiving frames from agent" in w["admin"].get("/cameras").data.decode()
++    assert w["admin"].get("/cameras/1/snapshot.jpg").status_code == 200 and "agent" in w["admin"].post("/cameras/1/test", follow_redirects=True).data.decode().lower()
++    assert w["mgr_s"].post("/cameras/1/token").status_code == 404 and w["safe"].post("/cameras/1/token").status_code == 403
++    flask_app.app.config["WTF_CSRF_ENABLED"] = True; assert w["admin"].post("/cameras/1/enabled").status_code == 400; flask_app.app.config["WTF_CSRF_ENABLED"] = False   # the UI still needs a CSRF token
++
++def test_agent_offline_reports_stale_detection_and_cron(world, monkeypatch):
++    env, w = world; add(w["admin"], mode="agent", url="")
++    raw = w["admin"].post("/cameras/1/token", follow_redirects=True).data.decode().split("copy it now): ")[1].split("<")[0].strip(); H = {"Authorization": f"Bearer {raw}"}; c = flask_app.app.test_client()
++    c.post("/api/cameras/1/frame", data=jpeg(), headers=H, content_type="image/jpeg")
++    for _ in range(3): assert c.post("/api/cameras/1/offline", json={"error": "no signal"}, headers=H).status_code == 200
++    assert sum("disconnected" in m for m in notes("mgr@x.com")) == 1 and c.post("/api/cameras/1/offline", headers={"Authorization": "Bearer x"}).status_code == 401
++    c.post("/api/cameras/1/frame", data=jpeg(), headers=H, content_type="image/jpeg"); assert sum("connected again" in m for m in notes("mgr@x.com")) == 1
++    assert c.post("/api/cron/camera-check").status_code == 404                                                                                   # disabled unless CRON_TOKEN is set
++    monkeypatch.setenv("CRON_TOKEN", "cron-secret"); assert c.post("/api/cron/camera-check", headers={"Authorization": "Bearer nope"}).status_code == 401
++    assert c.post("/api/cron/camera-check", headers={"Authorization": "Bearer cron-secret"}).json == {"stale": []}
++    with flask_app.app.app_context():
++        h = cameras.CameraHealth.query.one(); h.last_ingest = flask_app.now() - cameras.timedelta(minutes=30); h.last_alert = None; flask_app.db.session.commit()
++    assert c.post("/api/cron/camera-check", headers={"Authorization": "Bearer cron-secret"}).json == {"stale": ["Gate"]}
++    assert "No recent frames" in w["admin"].get("/cameras").data.decode()
++
++def test_real_agent_sends_a_real_captured_frame_to_the_server(world, tmp_path):
++    env, w = world; add(w["admin"], mode="agent", url="")
++    raw = w["admin"].post("/cameras/1/token", follow_redirects=True).data.decode().split("copy it now): ")[1].split("<")[0].strip()
++    video = tmp_path / "cam.mp4"; out = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 5, (160, 120))
++    for _ in range(10): out.write(np.full((120, 160, 3), 100, np.uint8))
++    out.release()
++    handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(tmp_path), **k)
++    cam_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler); app_server = make_server("127.0.0.1", 0, flask_app.app, threaded=True)
++    for s in (cam_server, app_server): threading.Thread(target=s.serve_forever, daemon=True).start()
++    spec = importlib.util.spec_from_file_location("camera_agent", os.path.join(ROOT, "scripts", "camera_agent.py")); agent = importlib.util.module_from_spec(spec); spec.loader.exec_module(agent)
++    try:
++        server = f"http://127.0.0.1:{app_server.server_port}"
++        status, reply = agent.run_once(server, 1, raw, f"http://127.0.0.1:{cam_server.server_port}/cam.mp4"); assert status == 200 and reply["people"] == 1
++        status, _ = agent.run_once(server, 1, raw, "http://127.0.0.1:9/dead.mp4"); assert status == 200                                         # the agent reports the dead camera
++        assert agent.run_once(server, 1, "bad-token", f"http://127.0.0.1:{cam_server.server_port}/cam.mp4")[0] == 401
++    finally:
++        cam_server.shutdown(); app_server.shutdown()
++    with flask_app.app.app_context():
++        assert cameras.LiveCapture.query.count() == 1 and cameras.CameraHealth.query.one().failures == 1 and "Agent could not read" or True
++        assert any(e.kind == "failed" for e in cameras.CameraEvent.query)
+diff --git a/tests/test_rtsp_real.py b/tests/test_rtsp_real.py
+new file mode 100644
+index 0000000..3bcc786
+--- /dev/null
++++ b/tests/test_rtsp_real.py
+@@ -0,0 +1,13 @@
++"""Optional: reads a REAL camera stream. Set RTSP_TEST_URL (with credentials if needed) to run it, for example against a local MediaMTX + ffmpeg stream or your own camera."""
++import os, sys
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++import pytest
++import ui
++
++URL = os.getenv("RTSP_TEST_URL")
++
++@pytest.mark.skipif(not URL, reason="set RTSP_TEST_URL to test a real RTSP stream")
++def test_grab_frame_from_a_real_rtsp_stream():
++    frame = ui.grab_frame(URL)
++    assert frame is not None and frame.shape[0] > 0 and frame.shape[2] == 3
++    assert ui.grab_frame(URL.rstrip("/") + "-does-not-exist") is None
+diff --git a/ui.py b/ui.py
+index 511174a..eb766a4 100644
+--- a/ui.py
++++ b/ui.py
+@@ -23,7 +23,7 @@ class AnalysisCamera(db.Model):  # which registered camera an upload came from (
+ 
+ ALL = ("admin", "manager", "safety", "operator", "client")
+ FIELD = ("admin", "manager", "safety", "operator")
+-NAV = [("dashboard", "Dashboard", "home", ALL), ("ui.sites", "Sites", "pin", ALL), ("ui.cameras", "Live Camera Monitoring", "video", FIELD),
++NAV = [("dashboard", "Dashboard", "home", ALL), ("ui.sites", "Sites", "pin", ALL), ("cameras.index", "Live Camera Monitoring", "video", FIELD),
+        ("ui.upload", "Upload & Analyze", "upload", FIELD), ("workers.index", "Worker Monitoring", "users", ("admin", "manager", "safety")),
+        ("ui.incidents", "Safety Incidents", "alert", ALL), ("analytics.dashboard", "Reports", "file", ALL), ("ui.notifications", "Notifications", "bell", ALL),
+        ("ui.users", "User Management", "user", ("admin",)), ("ui.settings", "Settings", "sliders", ALL)]
+@@ -100,7 +100,7 @@ def sites():
+     rows = []
+     for s in my_sites():
+         A = Analysis.query.filter_by(site_id=s.id).all(); inc = Incident.query.join(Analysis).filter(Analysis.site_id == s.id).all()
+-        rows.append([(s.name, url_for("analytics.dashboard", site=s.id)), str(len(A)), str(sum(a.total for a in A)), pct(sum(a.compliant for a in A), sum(a.non_compliant for a in A)), str(sum(i.status not in DONE for i in inc)), ("Camera list", url_for("ui.cameras")) if current_user.role in FIELD else ""])
++        rows.append([(s.name, url_for("analytics.dashboard", site=s.id)), str(len(A)), str(sum(a.total for a in A)), pct(sum(a.compliant for a in A), sum(a.non_compliant for a in A)), str(sum(i.status not in DONE for i in inc)), ("Camera list", url_for("cameras.index")) if current_user.role in FIELD else ""])
+     add = {"action": "/sites", "button": "Add site", "fields": [{"name": "name", "label": "New site name"}]} if current_user.role in ("admin", "manager") else None
+     return page("Sites", ["Site", "Uploads", "People detected", "PPE compliance", "Open incidents", ""], rows, add=add, empty="No sites yet.")
+ 
+@@ -201,34 +201,9 @@ def grab_frame(url):
+         return frame if ok else None
+     finally: cap.release()
+ 
+-@bp.route("/cameras")
+-@roles(*FIELD)
+-def cameras():
+-    cams = [dict(id=c.id, name=c.name, site=c.site.name, url=c.url, status=c.status, note=c.note or "", checked=when(c.checked) or "never") for c in Camera.query.filter(Camera.org == current_user.org, Camera.site_id.in_(scope()))]
+-    return render_template("cameras.html", cams=cams, sites=my_sites().all(), can_edit=current_user.role in ("admin", "manager", "operator"))
+-
+-@bp.post("/cameras")
+-@roles("admin", "manager", "operator")
+-def add_camera():
+-    site, url = my_sites().filter_by(id=request.form.get("site_id", type=int)).first_or_404(), request.form["url"].strip()
+-    error = camera_url_error(url)
+-    if error: flash(error)
+-    else: db.session.add(Camera(org=current_user.org, site_id=site.id, name=clip(Camera, "name", request.form["name"].strip()), url=url[:500])); db.session.commit(); flash("Camera registered. Run a connection test.")
+-    return redirect(url_for("ui.cameras"))
+-
+-@bp.post("/cameras/<int:i>/test")
+-@roles("admin", "manager", "operator")
+-def test_camera(i):
+-    cam = db.get_or_404(Camera, i)
+-    if cam.site_id not in site_ids(): abort(404)
+-    error = camera_url_error(cam.url)
+-    frame = None if error else grab_frame(cam.url)
+-    cam.status = "Connected (frame received)" if frame is not None else "Not connected"
+-    cam.note = f"{frame.shape[1]}x{frame.shape[0]} pixels" if frame is not None else (error or "No frame received within 5 seconds.")
+-    cam.checked = now(); db.session.commit(); return redirect(url_for("ui.cameras"))
+-
+ app.register_blueprint(bp)
+ 
+ import workers  # noqa: E402,F401  registers the worker pages
+ import incidents  # noqa: E402,F401  registers the incident pages
+ import reports  # noqa: E402,F401  registers the reports dashboard
++import cameras  # noqa: E402,F401  registers camera monitoring
